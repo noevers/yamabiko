@@ -154,6 +154,16 @@ func newMovingTunnel(ctx context.Context, mux *relay.TunMux, first relay.Transpo
 
 // nodeClient is the client for a node at a resolved address.
 func nodeClient(nb nodeBuild, a *net.UDPAddr, port *relay.TunPort, insecure bool, keepalive time.Duration) relay.Transport {
+	if nb.UseQUIC {
+		return relay.NewStreamPacketClient(port, relay.QUICStreamDialer(a.String(), nb.SNI, nb.Cfg.Control), nb.Cfg)
+	}
+	if nb.UseReality {
+		dial := streamconn.RealityDialer(a.String(), streamconn.RealityClientConfig{
+			ServerName: nb.SNI, PublicKey: nb.RealityKey, ShortID: nb.RealitySID,
+			Fingerprint: nb.Fingerprint,
+		}, nb.Cfg.Control)
+		return relay.NewStreamPacketClient(port, dial, nb.Cfg)
+	}
 	if nb.UseTCP {
 		var tlsConf *tls.Config
 		if nb.SNI != "" {

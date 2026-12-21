@@ -73,6 +73,22 @@ func TestParseURIRejects(t *testing.T) {
 	}
 }
 
+func TestRealityURIFieldsRoundTrip(t *testing.T) {
+	want := Node{
+		Name: "Reality", Server: "reality.example:443", Password: "p@ss",
+		Transport: "reality", SNI: "www.example.com",
+		PublicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", ShortID: "0123456789abcdef",
+		Fingerprint: "chrome",
+	}
+	got, err := ParseURI(want.URI())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("round trip got %+v, want %+v (uri %s)", got, want, want.URI())
+	}
+}
+
 func TestParseSubscription(t *testing.T) {
 	plain := "tsubasa://a@h1:443#n1\n" +
 		"# a comment line, ignored\n" +

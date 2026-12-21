@@ -21,3 +21,7 @@
 /logo/
 /.scratch/
 /pathbench-results/
+
+# Local configs with the tunnel password
+/yamabiko.toml
+/yamabiko-windows-full.toml

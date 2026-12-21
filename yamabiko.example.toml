@@ -23,14 +23,15 @@ active = "tokyo"   # which exit to start on
 #     Fetch a subscription via the GUI or:  POST /subscription?url=...
 #     It is remembered in a [subscription] table the control plane writes, so
 #     fetching again replaces what it gave before and keeps nodes added by hand.
-# nodes = ["tsubasa://pw1@tokyo.example:443?transport=tcp&obfs=tls&sni=www.example.com#Tokyo-TCP", "tsubasa://pw2@osaka.example:15300#Osaka-UDP"]
+# nodes = ["tsubasa://pw1@tokyo.example:443?transport=tcp&obfs=tls&sni=www.example.com#Tokyo-TCP", "tsubasa://pw2@quic.example:443?transport=quic&sni=quic.example.com&obfs=tls#Tokyo-QUIC", "tsubasa://pw3@osaka.example:15300#Osaka-UDP"]
 
-# ── Transport (UDP default; TCP/TLS where UDP does not get through) ─────────
-transport    = "udp"        # udp | tcp | auto | faketcp | faketcp-auto
+# ── Transport (UDP default; TCP/TLS or HTTP/3 QUIC as needed) ────────────────
+transport    = "udp"        # udp | tcp | quic | auto | faketcp | faketcp-auto
                             # auto: try UDP, fall back to TCP stream
+                            # quic: HTTP/3 CONNECT-UDP over UDP; requires a trusted TLS certificate
                             # faketcp-auto: start UDP, switch to fake-TCP if UDP stops getting through
-# tcp-sni    = "www.example.com"  # TLS SNI for transport=tcp (wraps the stream in TLS)
-# tcp-insecure = false          # skip cert verification (self-signed fallback server)
+# tcp-sni    = "www.example.com"  # TLS server name for scalar tcp/quic transport
+# tcp-insecure = false          # skip cert verification (self-signed TCP/TLS fallback only)
 
 # ── TUN interface (TUN mode) ─────────────────────────────────────────────────
 tun-addr = "10.9.0.2/24"    # this client's inner address (distinct per client)

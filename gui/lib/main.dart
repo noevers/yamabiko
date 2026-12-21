@@ -18,6 +18,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:launch_at_startup/launch_at_startup.dart';
 import 'package:tray_manager/tray_manager.dart';
@@ -1609,6 +1610,7 @@ class _SettingsViewState extends State<SettingsView> {
   Map<String, dynamic> _f = {};
   bool _loading = true, _saving = false, _rawMode = false, _rawLoaded = false;
   bool _rawLoading = false;
+  String? _routeSelection;
   String? _note;
   bool _noteOk = true;
 
@@ -1658,6 +1660,7 @@ class _SettingsViewState extends State<SettingsView> {
       ].join('\n');
       _direct.text = ((f['direct'] as List?) ?? const []).join('\n');
       _rules.text = ((f['route_rules'] as List?) ?? const []).join('\n');
+      _routeSelection = null;
       setState(() {
         _loading = false;
         if (!keepNote) _note = null;
@@ -2012,89 +2015,310 @@ class _SettingsViewState extends State<SettingsView> {
   Widget _form() {
     if (_loading) return const Center(child: CircularProgressIndicator());
     return ListView(children: [
-      _section(tr('Exits and routing')),
-      _multi(_exits, tr('Exits (one "name=host:port" per line)')),
-      _multi(
-          _nodes,
-          tr('Nodes (one tsubasa:// URI per line — from the subscription, or '
-              'hand-added)')),
-      _txt('active', tr('Active exit'), hint: tr('name of the startup exit')),
-      _multi(
-          _lanes,
-          tr('Lanes, one "name = node" per line: a rule that ends in the name '
-              'of a lane goes by its node')),
-      _sw('china_direct', tr('Keep China direct'),
-          tr('China IPs bypass the tunnel (embedded chnroute)')),
-      _multi(_direct, tr('Extra direct CIDRs (one per line)')),
-      _multi(
-          _rules,
-          tr('Route rules, one per line (cidr,8.8.8.0/24,direct · '
-              'suffix,example.com,direct; names are edited on the Names page '
-              'too)')),
-      _section(tr('Interface')),
-      Row(children: [
-        Expanded(
-            child: _txt('tun_addr', tr('TUN address'), hint: '10.9.0.2/24')),
-        const SizedBox(width: 12),
-        Expanded(child: _txt('tun', tr('TUN name'))),
-      ]),
-      Row(children: [
-        Expanded(child: _txt('tun_mtu', 'TUN MTU')),
-        const SizedBox(width: 12),
-        Expanded(child: _txt('mtu', tr('Wire MTU'))),
-      ]),
-      _section(tr('Transport')),
-      _dd('transport', tr('Wire transport'),
-          const ['udp', 'tcp', 'auto', 'faketcp', 'faketcp-auto']),
-      Row(children: [
-        Expanded(
-            child:
-                _txt('tcp_sni', 'TCP/TLS SNI', hint: tr('blank = plain TCP'))),
-        const SizedBox(width: 12),
-        Expanded(
-            child: _txt('socks_listen', tr('SOCKS listen'),
-                hint: tr('blank = TUN mode'))),
-      ]),
-      _sw('tcp_insecure', tr('TCP insecure TLS'),
-          tr('skip certificate verification for self-signed stream exits')),
-      _txt('window', tr('Drop window'), hint: 'auto | LO-HI | none'),
-      _dd('policy', tr('Reshape policy'), const ['auto', 'padup', 'split']),
-      _sw('calibrate', tr('Self-calibrate'),
-          tr('discover + track the drop window')),
-      _sw('pmtu', tr('PMTU discovery'),
-          tr('find the largest non-fragmenting size')),
-      _sw('reorder', tr('Reorder buffer'),
-          tr('resequence tunnel DATA before the inner TCP sees it')),
-      _txt('paths', tr('Paths'),
-          hint: tr('1 = one socket; 4 = four source ports, best ones used')),
-      _section(tr('Error correction')),
-      _sw('fec_enabled', tr('Forward error correction'),
-          tr('recover loss without retransmits (set on both ends)')),
-      Row(children: [
-        Expanded(child: _txt('fec_gen', tr('Sources / generation'))),
-        const SizedBox(width: 12),
-        Expanded(child: _txt('fec_min', tr('Baseline repairs'))),
-      ]),
-      _section(tr('Congestion control')),
-      _sw('cc_enabled', tr('Copa pacing'),
-          tr('delay-based, loss-insensitive (both ends)')),
-      _sw('cc_compete', tr('Competitive mode'),
-          tr('hold share vs buffer-fillers')),
-      _section(tr('Obfuscation')),
-      _sw('obfs_enabled', tr('Obfuscation'),
-          tr('PSK-keyed wire (set on both ends)')),
-      _dd('obfs_prefix', tr('Obfuscation prefix'), const ['none', 'tls']),
-      _section(tr('Tuning and endpoints')),
-      _txt('autotune', tr('Autotune interval'),
-          hint: tr('e.g. 30m (blank = off)')),
-      _txt('keepalive', tr('Keepalive'), hint: tr('e.g. 15s')),
-      _txt('report', tr('Scorecard interval'),
-          hint: tr('e.g. 1h (blank = off)')),
-      _txt('control', tr('Control endpoint'), hint: '127.0.0.1:9301'),
-      _txt('metrics', tr('Metrics endpoint'), hint: tr('blank = off')),
+      _quickSetup(),
+      const SizedBox(height: 12),
+      ExpansionTile(
+        tilePadding: EdgeInsets.zero,
+        title: Text(tr('Advanced settings')),
+        subtitle: Text(tr('MTU, FEC, transport defaults and custom routes')),
+        children: _advancedSetup(),
+      ),
       const SizedBox(height: 8),
     ]);
   }
+
+  Widget _quickSetup() => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _section(tr('Quick setup')),
+          Text(tr('Paste a tsubasa:// share link for each server. The password, '
+              'transport and obfuscation settings are carried by the link.'),
+              style: TextStyle(fontSize: 12, color: context.inkSoft)),
+          const SizedBox(height: 8),
+          _nodeList(),
+          const SizedBox(height: 12),
+          _section(tr('Routing mode')),
+          DropdownButtonFormField<String>(
+            initialValue: _routeMode(),
+            decoration: InputDecoration(
+                labelText: tr('How should traffic be routed?'), isDense: true),
+            items: [
+              DropdownMenuItem(
+                  value: 'split', child: Text(tr('Smart split (recommended)'))),
+              DropdownMenuItem(
+                  value: 'global', child: Text(tr('Global proxy'))),
+              DropdownMenuItem(
+                  value: 'custom', child: Text(tr('Custom rules'))),
+            ],
+            onChanged: (v) {
+              if (v == null) return;
+              setState(() {
+                _routeSelection = v;
+                if (v == 'split') _f['china_direct'] = true;
+                if (v == 'global') _f['china_direct'] = false;
+              });
+            },
+          ),
+          const SizedBox(height: 6),
+          Text(_routeHint(),
+              style: TextStyle(fontSize: 12, color: context.inkSoft)),
+        ],
+      );
+
+  String _routeMode() {
+    if (_routeSelection != null) return _routeSelection!;
+    if (_direct.text.trim().isNotEmpty || _rules.text.trim().isNotEmpty) {
+      return 'custom';
+    }
+    return _f['china_direct'] == true ? 'split' : 'global';
+  }
+
+  String _routeHint() {
+    switch (_routeMode()) {
+      case 'global':
+        return tr('All IPv4 traffic uses the selected server. IPv6 remains blocked by default.');
+      case 'custom':
+        return tr('Your advanced CIDR and domain rules are active.');
+      default:
+        return tr('Mainland China IPs go direct; other IPv4 traffic uses the selected server.');
+    }
+  }
+
+  List<String> _configuredNodeURIs() {
+    final nodes = _lines(_nodes);
+    if (nodes.isNotEmpty) return nodes;
+    return _lines(_exits);
+  }
+
+  String _nodeName(String uri) {
+    final parsed = Uri.tryParse(uri);
+    if (parsed != null && parsed.fragment.isNotEmpty) return parsed.fragment;
+    if (parsed != null && parsed.host.isNotEmpty) {
+      return parsed.hasPort ? '${parsed.host}:${parsed.port}' : parsed.host;
+    }
+    final eq = uri.indexOf('=');
+    return eq > 0 ? uri.substring(0, eq).trim() : uri;
+  }
+
+  String _nodeSummary(String uri) {
+    final parsed = Uri.tryParse(uri);
+    if (parsed == null || parsed.host.isEmpty) return uri;
+    final transport = parsed.queryParameters['transport'] ?? 'udp';
+    final address = parsed.hasPort ? '${parsed.host}:${parsed.port}' : parsed.host;
+    return '$address · $transport';
+  }
+
+  Widget _nodeList() {
+    final nodes = _configuredNodeURIs();
+    return Card(
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: const EdgeInsets.all(10),
+        child: Column(
+          children: [
+            if (nodes.isEmpty)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                child: Text(tr('No server nodes yet. Add a share link or import a subscription.'),
+                    style: TextStyle(color: context.inkSoft)),
+              )
+            else
+              for (final uri in nodes)
+                ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: Radio<String>(
+                    value: _nodeName(uri),
+                    groupValue: (_f['active'] ?? '').toString().isEmpty
+                        ? _nodeName(nodes.first)
+                        : _f['active'].toString(),
+                    onChanged: (name) => setState(() => _f['active'] = name),
+                  ),
+                  title: Text(_nodeName(uri)),
+                  subtitle: Text(_nodeSummary(uri),
+                      maxLines: 1, overflow: TextOverflow.ellipsis),
+                  trailing: IconButton(
+                    tooltip: tr('Remove'),
+                    icon: const Icon(Icons.delete_outline),
+                    onPressed: () => setState(() {
+                      final kept = nodes.where((n) => n != uri).toList();
+                      final target = _lines(_nodes).isNotEmpty ? _nodes : _exits;
+                      target.text = kept.join('\n');
+                      if (kept.isEmpty) {
+                        _f['active'] = '';
+                      } else if (_f['active'] == _nodeName(uri)) {
+                        _f['active'] = _nodeName(kept.first);
+                      }
+                    }),
+                  ),
+                ),
+            const SizedBox(height: 4),
+            Row(children: [
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: _addNode,
+                  icon: const Icon(Icons.add_link, size: 18),
+                  label: Text(tr('Add share link')),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: _addNodeFromClipboard,
+                  icon: const Icon(Icons.content_paste_go_outlined, size: 18),
+                  label: Text(tr('Add from clipboard')),
+                ),
+              ),
+            ]),
+            const SizedBox(height: 8),
+            SizedBox(
+              width: double.infinity,
+              child: OutlinedButton.icon(
+                onPressed: _importSub,
+                icon: const Icon(Icons.cloud_download_outlined, size: 18),
+                label: Text(tr('Import subscription')),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _addNode() async {
+    final ctrl = TextEditingController();
+    final uri = await showDialog<String>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: Text(tr('Add server node')),
+        content: SizedBox(
+          width: 520,
+          child: TextField(
+            controller: ctrl,
+            autofocus: true,
+            minLines: 2,
+            maxLines: 4,
+            decoration: InputDecoration(
+                labelText: tr('Share link'),
+                hintText: 'tsubasa://password@server:15300#Tokyo'),
+          ),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(c), child: Text(tr('Cancel'))),
+          FilledButton(
+              onPressed: () => Navigator.pop(c, ctrl.text.trim()),
+              child: Text(tr('Add'))),
+        ],
+      ),
+    );
+    ctrl.dispose();
+    if (!mounted || uri == null || uri.isEmpty) return;
+    _addNodeLinks(uri);
+  }
+
+  Future<void> _addNodeFromClipboard() async {
+    try {
+      final data = await Clipboard.getData(Clipboard.kTextPlain);
+      if (!mounted) return;
+      final text = data?.text?.trim() ?? '';
+      if (text.isEmpty) {
+        setState(() {
+          _note = tr('Clipboard has no text to add.');
+          _noteOk = false;
+        });
+        return;
+      }
+      _addNodeLinks(text);
+    } on PlatformException {
+      if (!mounted) return;
+      setState(() {
+        _note = tr('Could not read the clipboard.');
+        _noteOk = false;
+      });
+    }
+  }
+
+  void _addNodeLinks(String uri) {
+    final links = uri
+        .split(RegExp(r'[\r\n]+'))
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
+    if (links.any((e) => !e.startsWith('tsubasa://'))) {
+      setState(() {
+        _note = tr('A node must start with tsubasa://');
+        _noteOk = false;
+      });
+      return;
+    }
+    final old = _lines(_nodes);
+    final added = [...old, for (final link in links) if (!old.contains(link)) link];
+    setState(() {
+      _nodes.text = added.join('\n');
+      if ((_f['active'] ?? '').toString().isEmpty && added.isNotEmpty) {
+        _f['active'] = _nodeName(added.first);
+      }
+      _note = tr('Node added. Save to apply it.');
+      _noteOk = true;
+    });
+  }
+
+  List<Widget> _advancedSetup() => [
+        _section(tr('Legacy exits and custom routing')),
+        _multi(_exits, tr('Legacy exits (one "name=host:port" per line)')),
+        _multi(_nodes, tr('Node links (advanced text editor)')),
+        _txt('active', tr('Active node'), hint: tr('node name')),
+        _multi(_lanes, tr('Lanes (advanced)')),
+        _sw('china_direct', tr('Keep China direct'),
+            tr('China IPs bypass the tunnel (embedded chnroute)')),
+        _multi(_direct, tr('Extra direct CIDRs (one per line)')),
+        _multi(_rules, tr('Route rules (advanced)')),
+        _section(tr('Interface')),
+        Row(children: [
+          Expanded(child: _txt('tun_addr', tr('TUN address'), hint: '10.9.0.2/24')),
+          const SizedBox(width: 12),
+          Expanded(child: _txt('tun', tr('TUN name'))),
+        ]),
+        Row(children: [
+          Expanded(child: _txt('tun_mtu', 'TUN MTU')),
+          const SizedBox(width: 12),
+          Expanded(child: _txt('mtu', tr('Wire MTU'))),
+        ]),
+        _section(tr('Transport defaults')),
+        _dd('transport', tr('Wire transport'), const ['udp', 'tcp', 'reality', 'quic', 'auto', 'faketcp', 'faketcp-auto']),
+        Row(children: [
+          Expanded(child: _txt('tcp_sni', 'TCP/TLS SNI', hint: tr('blank = plain TCP'))),
+          const SizedBox(width: 12),
+          Expanded(child: _txt('socks_listen', tr('SOCKS listen'), hint: tr('blank = TUN mode'))),
+        ]),
+        _sw('tcp_insecure', tr('TCP insecure TLS'), tr('skip certificate verification for self-signed stream exits')),
+        _txt('window', tr('Drop window'), hint: 'auto | LO-HI | none'),
+        _dd('policy', tr('Reshape policy'), const ['auto', 'padup', 'split']),
+        _sw('calibrate', tr('Self-calibrate'), tr('discover + track the drop window')),
+        _sw('pmtu', tr('PMTU discovery'), tr('find the largest non-fragmenting size')),
+        _sw('reorder', tr('Reorder buffer'), tr('resequence tunnel DATA before the inner TCP sees it')),
+        _txt('paths', tr('Paths'), hint: tr('1 = one socket; 4 = four source ports, best ones used')),
+        _section(tr('Error correction')),
+        _sw('fec_enabled', tr('Forward error correction'), tr('recover loss without retransmits (set on both ends)')),
+        Row(children: [
+          Expanded(child: _txt('fec_gen', tr('Sources / generation'))),
+          const SizedBox(width: 12),
+          Expanded(child: _txt('fec_min', tr('Baseline repairs'))),
+        ]),
+        _section(tr('Congestion control')),
+        _sw('cc_enabled', tr('Copa pacing'), tr('delay-based, loss-insensitive (both ends)')),
+        _sw('cc_compete', tr('Competitive mode'), tr('hold share vs buffer-fillers')),
+        _section(tr('Obfuscation')),
+        _sw('obfs_enabled', tr('Obfuscation'), tr('PSK-keyed wire (set on both ends)')),
+        _dd('obfs_prefix', tr('Obfuscation prefix'), const ['none', 'tls']),
+        _section(tr('Tuning and endpoints')),
+        _txt('autotune', tr('Autotune interval'), hint: tr('e.g. 30m (blank = off)')),
+        _txt('keepalive', tr('Keepalive'), hint: tr('e.g. 15s')),
+        _txt('report', tr('Scorecard interval'), hint: tr('e.g. 1h (blank = off)')),
+        _txt('control', tr('Control endpoint'), hint: '127.0.0.1:9301'),
+        _txt('metrics', tr('Metrics endpoint'), hint: tr('blank = off')),
+      ];
 
   Widget _section(String s) => BarHeading(s);
 

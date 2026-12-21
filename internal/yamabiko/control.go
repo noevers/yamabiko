@@ -601,8 +601,8 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, engine *app
 				defer wg.Done()
 				for job := range jobs {
 					n := job.n
-					if n.Transport == yamabikoTransportFakeTCP || n.Transport == yamabikoTransportFakeTCPAuto {
-						continue // raw fake-TCP probing needs Linux/root; do not mis-probe it as UDP.
+					if n.Transport == yamabikoTransportFakeTCP || n.Transport == yamabikoTransportFakeTCPAuto || n.Transport == yamabikoTransportQUIC {
+						continue // raw fake-TCP and HTTP/3 probing are not implemented here; do not mis-probe as UDP.
 					}
 					password := n.Password
 					if password == "" {

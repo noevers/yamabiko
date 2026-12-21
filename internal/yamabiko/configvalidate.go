@@ -116,6 +116,9 @@ func validateYamabikoDoc(d *conf.Doc) error {
 	if err != nil {
 		return err
 	}
+	if len(nodes) == 0 && tp == yamabikoTransportQUIC && strings.TrimSpace(d.Str("tcp-sni", "")) == "" {
+		return fmt.Errorf("transport=quic requires tcp-sni (the TLS server name)")
+	}
 	for _, n := range nodes {
 		nb := shapeNode(cfg, n, cfg.PSK)
 		if err := nb.Cfg.Validate(); err != nil {

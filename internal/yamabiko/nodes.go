@@ -102,10 +102,15 @@ func configPassword(d *conf.Doc) string {
 // nodeBuild is everything needed to bring up the active node: a config with the
 // node's credentials/obfs overlaid, where to reach it, and how.
 type nodeBuild struct {
-	Cfg    relay.Config
-	Addr   string // host:port
-	UseTCP bool
-	SNI    string
+	Cfg         relay.Config
+	Addr        string // host:port
+	UseTCP      bool
+	UseReality  bool
+	UseQUIC     bool
+	SNI         string
+	RealityKey  string
+	RealitySID  string
+	Fingerprint string
 }
 
 // applyNode overlays a node's per-node settings onto base: the PSK comes from
@@ -129,7 +134,12 @@ func shapeNode(base relay.Config, n subscribe.Node, psk []byte) nodeBuild {
 		cfg.ObfsPrefix = n.ObfsPrefix
 	}
 	cfg.Transport = relayTransportForYamabiko(n.Transport)
-	return nodeBuild{Cfg: cfg, Addr: n.Server, UseTCP: n.Transport == yamabikoTransportTCP, SNI: n.SNI}
+	return nodeBuild{
+		Cfg: cfg, Addr: n.Server, UseTCP: n.Transport == yamabikoTransportTCP,
+		UseReality: n.Transport == yamabikoTransportReality, SNI: n.SNI,
+		UseQUIC:    n.Transport == yamabikoTransportQUIC,
+		RealityKey: n.PublicKey, RealitySID: n.ShortID, Fingerprint: n.Fingerprint,
+	}
 }
 
 // applyRules loads the rules about addresses into a policy, one per line:

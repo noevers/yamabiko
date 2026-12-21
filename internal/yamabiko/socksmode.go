@@ -129,6 +129,12 @@ func runSocksMode(parent context.Context, doc *conf.Doc, cfg relay.Config, addrs
 			tlsConf = streamconn.ClientTLSConfig(sni, doc.Bool("tcp-insecure", false))
 		}
 		client = relay.NewStreamPacketClient(app, relay.StreamDialer(addrs[0].String(), tlsConf), cfg)
+	} else if tp == yamabikoTransportQUIC {
+		sni := strings.TrimSpace(doc.Str("tcp-sni", ""))
+		if sni == "" {
+			return errors.New("transport=quic requires tcp-sni (the TLS server name)")
+		}
+		client = relay.NewStreamPacketClient(app, relay.QUICStreamDialer(addrs[0].String(), sni, cfg.Control), cfg)
 	} else if tp == yamabikoTransportAutoTCP {
 		udpCtx, udpCancel := context.WithCancel(ctx)
 		defer udpCancel()

@@ -155,9 +155,9 @@ func RunTunnel(ctx context.Context, config []byte, dev relay.PacketIO, opt Tunne
 		return err
 	}
 	switch pre.tp {
-	case yamabikoTransportUDP, yamabikoTransportTCP:
+	case yamabikoTransportUDP, yamabikoTransportTCP, yamabikoTransportQUIC:
 	default:
-		return fmt.Errorf("transport = %q is not available where the adapter is the system's: udp or tcp", pre.tp)
+		return fmt.Errorf("transport = %q is not available where the adapter is the system's: udp, tcp, or quic", pre.tp)
 	}
 	split, err := parseRouteSplit(doc.Str("route.split", ""))
 	if err != nil {
@@ -318,6 +318,12 @@ func RunTunnel(ctx context.Context, config []byte, dev relay.PacketIO, opt Tunne
 			tlsConf = streamconn.ClientTLSConfig(sni, insecure)
 		}
 		client = relay.NewStreamPacketClient(port, relay.StreamDialer(addrs[0].String(), tlsConf), cfg)
+	case pre.tp == yamabikoTransportQUIC:
+		sni := strings.TrimSpace(doc.Str("tcp-sni", ""))
+		if sni == "" {
+			return errors.New("transport=quic requires tcp-sni (the TLS server name)")
+		}
+		client = relay.NewStreamPacketClient(port, relay.QUICStreamDialer(addrs[0].String(), sni, cfg.Control), cfg)
 	default:
 		client = relay.NewPacketClient(port, addrs, cfg, keepalive)
 	}

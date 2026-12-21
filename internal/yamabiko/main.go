@@ -452,6 +452,13 @@ func Main() {
 		}
 		client = relay.NewStreamPacketClient(port, relay.StreamDialerControl(addrs[0].String(), tlsConf, cfg.Control), cfg)
 		log.Printf("yamabiko: transport=tcp (tls=%v) -> %s", tlsConf != nil, addrs[0])
+	case tp == yamabikoTransportQUIC:
+		sni := strings.TrimSpace(doc.Str("tcp-sni", ""))
+		if sni == "" {
+			log.Fatal("yamabiko: transport=quic requires tcp-sni (the TLS server name)")
+		}
+		client = relay.NewStreamPacketClient(port, relay.QUICStreamDialer(addrs[0].String(), sni, cfg.Control), cfg)
+		log.Printf("yamabiko: transport=quic (HTTP/3 CONNECT-UDP) -> %s", addrs[0])
 	case tp == yamabikoTransportAutoTCP:
 		// Try UDP first; if it doesn't establish quickly (UDP blocked/QoS'd),
 		// give up and fall back to the TCP stream transport to the same server.
@@ -758,6 +765,8 @@ func parseIPv4ConfigAddr(key, raw, def string) (netip.Addr, error) {
 const (
 	yamabikoTransportUDP         = "udp"
 	yamabikoTransportTCP         = "tcp"
+	yamabikoTransportReality     = "reality"
+	yamabikoTransportQUIC        = "quic"
 	yamabikoTransportAutoTCP     = "auto"
 	yamabikoTransportFakeTCP     = "faketcp"
 	yamabikoTransportFakeTCPAuto = "faketcp-auto"
@@ -769,10 +778,10 @@ func parseYamabikoTransport(raw string) (string, error) {
 		tp = yamabikoTransportUDP
 	}
 	switch tp {
-	case yamabikoTransportUDP, yamabikoTransportTCP, yamabikoTransportAutoTCP, yamabikoTransportFakeTCP, yamabikoTransportFakeTCPAuto:
+	case yamabikoTransportUDP, yamabikoTransportTCP, yamabikoTransportReality, yamabikoTransportQUIC, yamabikoTransportAutoTCP, yamabikoTransportFakeTCP, yamabikoTransportFakeTCPAuto:
 		return tp, nil
 	default:
-		return "", fmt.Errorf("invalid transport %q (want udp, tcp, auto, faketcp, or faketcp-auto)", raw)
+		return "", fmt.Errorf("invalid transport %q (want udp, tcp, reality, quic, auto, faketcp, or faketcp-auto)", raw)
 	}
 }
 
