@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -24,8 +26,9 @@ func query(t testing.TB, id uint16, name string, typ uint16) []byte {
 	return msg
 }
 
-// answerTo makes a response to q holding addrs as A records under the
-// question's name (written as a pointer to it), each with ttl.
+// answerTo makes a response to q holding addrs under the question's name
+// (written as a pointer to it), each with ttl: A records, and AAAA ones for
+// the addresses that are IPv6.
 func answerTo(t testing.TB, q []byte, ttl uint32, addrs ...string) []byte {
 	t.Helper()
 	out := makeAnswer(q, ttl, addrs...)
@@ -48,13 +51,17 @@ func makeAnswer(q []byte, ttl uint32, addrs ...string) []byte {
 	binary.BigEndian.PutUint16(out[8:], 0)
 	binary.BigEndian.PutUint16(out[10:], 0)
 	for _, a := range addrs {
-		ip := netip.MustParseAddr(a).As4()
+		ip := netip.MustParseAddr(a)
+		typ := uint16(typeA)
+		if ip.Is6() {
+			typ = typeAAAA
+		}
 		out = append(out, 0xC0, dnsHeader) // the question's name
-		out = binary.BigEndian.AppendUint16(out, typeA)
+		out = binary.BigEndian.AppendUint16(out, typ)
 		out = binary.BigEndian.AppendUint16(out, classIN)
 		out = binary.BigEndian.AppendUint32(out, ttl)
-		out = binary.BigEndian.AppendUint16(out, 4)
-		out = append(out, ip[:]...)
+		out = binary.BigEndian.AppendUint16(out, uint16(ip.BitLen()/8))
+		out = append(out, ip.AsSlice()...)
 	}
 	return out
 }
@@ -419,22 +426,37 @@ func TestListFilesInTheFormsTheyComeIn(t *testing.T) {
 	}
 	write("mixed.txt", "\xef\xbb\xbf# a comment\n\nexample.com\n.dotted.example\n*.star.example\n+.plus.example  # trailing\n"+
 		"DOMAIN-SUFFIX,rule.example\ndomain,exact.example,DIRECT\nserver=/dnsmasq.example/114.114.114.114\n"+
-		"payload:\n  - '+.yaml.example'\n  - \"quoted.example\"\n// done\n; really\nUPPER.Example\r\n")
+		"payload:\n  - '+.yaml.example'\n  - \"quoted.example\"\n// done\n; really\nUPPER.Example\r\n"+
+		// Rules of other kinds, as lists of rules carry them beside the names:
+		// a keyword is kept as one, the rest are passed over and counted.
+		"DOMAIN-KEYWORD,Tracker\nIP-CIDR,10.0.0.0/8,no-resolve\nIP-CIDR6,2001:db8::/32\nPROCESS-NAME,game.exe\n"+
+		"  - '192.0.2.0/24'\n198.51.100.7\nip-asn,64496\nIP-CIDR,2001:db8:1::/48\n2001:db8::7\n")
 	got, err := ReadList(filepath.Join(dir, "mixed.txt"))
-	want := []string{"example.com", "dotted.example", "star.example", "plus.example", "rule.example", "exact.example",
-		"dnsmasq.example", "yaml.example", "quoted.example", "upper.example"}
+	want := List{Names: []string{"example.com", "dotted.example", "star.example", "plus.example", "rule.example", "exact.example",
+		"dnsmasq.example", "yaml.example", "quoted.example", "upper.example"}, Keywords: []string{"tracker"},
+		Nets:    []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("192.0.2.0/24"), netip.MustParsePrefix("198.51.100.7/32")},
+		Skipped: 5}
 	if err != nil || !reflect.DeepEqual(got, want) {
-		t.Fatalf("ReadList: %v\n got %v\nwant %v", err, got, want)
+		t.Fatalf("ReadList: %v\n got %+v\nwant %+v", err, got, want)
 	}
 
-	// One line that is not a name fails the file, and says which.
-	write("bad.txt", "good.example\nIP-CIDR,10.0.0.0/8\n")
-	if _, err := ReadList(filepath.Join(dir, "bad.txt")); err == nil || !strings.Contains(err.Error(), "line 2") {
-		t.Fatalf("a list with a line that is not a name: %v", err)
+	// One line that is neither a name nor a rule fails the file, and says which.
+	for _, bad := range []string{"not a name at all", "example.com,example.org", "DOMAIN-KEYWORD,two words", "server=/unfinished"} {
+		write("bad.txt", "good.example\n"+bad+"\n")
+		if _, err := ReadList(filepath.Join(dir, "bad.txt")); err == nil || !strings.Contains(err.Error(), "line 2") {
+			t.Fatalf("a list with the line %q: %v", bad, err)
+		}
 	}
-	write("empty.txt", "# nothing\n")
-	if _, err := ReadList(filepath.Join(dir, "empty.txt")); err == nil {
-		t.Fatal("a list that names nothing was read")
+	// A list of nothing a rule can use is no list; one of networks alone is.
+	for _, none := range []string{"# nothing\n", "IP-CIDR6,2001:db8::/32\nPROCESS-NAME,game.exe\n"} {
+		write("empty.txt", none)
+		if _, err := ReadList(filepath.Join(dir, "empty.txt")); err == nil {
+			t.Fatalf("a list that names nothing was read: %q", none)
+		}
+	}
+	write("nets.txt", "IP-CIDR,10.1.2.3/8\n192.0.2.0/24\n")
+	if l, err := ReadList(filepath.Join(dir, "nets.txt")); err != nil || len(l.Nets) != 2 || l.Nets[0].String() != "10.0.0.0/8" {
+		t.Fatalf("a list of networks: %+v %v", l, err)
 	}
 	write("half.txt", "server=/unfinished\n")
 	if _, err := ReadList(filepath.Join(dir, "half.txt")); err == nil {
@@ -470,6 +492,147 @@ func TestListFilesInTheFormsTheyComeIn(t *testing.T) {
 			t.Errorf("%v: %d rules say direct, want 2", order, r.direct)
 		}
 	}
+
+	// A list's keywords are keywords of its rule; of two lists with the same
+	// name, the one written later has it.
+	write("ads.txt", "DOMAIN-KEYWORD,adserv\nshared.example\n")
+	write("work.txt", "shared.example\n")
+	r := rules(t, dir, "list,ads.txt,block", "list,work.txt,proxy")
+	if got, rule := r.Match("x.adserver.example"); got != Block || !strings.Contains(rule.Text, "ads.txt") {
+		t.Errorf("a list's keyword: %v %+v", got, rule)
+	}
+	if got, _ := r.Match("shared.example"); got != Proxy {
+		t.Errorf("the later of two lists: %v", got)
+	}
+	// A list's networks have its rule: the narrowest that holds an address
+	// has it, the later of two lists has a network both name, and each needs
+	// a route by where its rule sends it.
+	write("media.txt", "IP-CIDR,203.0.113.0/24\nIP-CIDR,198.51.100.0/24\n192.0.2.0/24\n")
+	write("home.txt", "203.0.113.128/25\n192.0.2.0/24\nhome.example\n")
+	nr := NewRules("media")
+	for _, line := range []string{"list,media.txt,media", "list,home.txt,direct", "list,ads.txt,block"} {
+		if err := nr.Add(line, dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for addr, want := range map[string]string{
+		"203.0.113.5":   "media/24",
+		"203.0.113.200": "direct/25",
+		"192.0.2.9":     "direct/24",
+		"198.51.100.1":  "media/24",
+		"10.0.0.1":      "",
+	} {
+		got := ""
+		if rule, bits := nr.Net(netip.MustParseAddr(addr)); rule != nil {
+			got = rule.Verdict.String()
+			if rule.Lane != "" {
+				got = rule.Lane
+			}
+			got += "/" + strconv.Itoa(bits)
+		}
+		if got != want {
+			t.Errorf("Net(%s) = %q, want %q", addr, got, want)
+		}
+	}
+	outside, inside := nr.Networks()
+	list := func(ps []netip.Prefix) string {
+		var out []string
+		for _, p := range ps {
+			out = append(out, p.String())
+		}
+		sort.Strings(out)
+		return strings.Join(out, " ")
+	}
+	if list(outside) != "192.0.2.0/24 203.0.113.128/25" || list(inside) != "198.51.100.0/24 203.0.113.0/24" {
+		t.Errorf("networks: outside %s, inside %s", list(outside), list(inside))
+	}
+	if rule, _ := (*Rules)(nil).Net(netip.MustParseAddr("192.0.2.9")); rule != nil {
+		t.Error("no rules have a network")
+	}
+	// A network two lists name is one rule: four networks, and home.example.
+	if two := rules(t, dir, "list,media.txt,proxy", "list,home.txt,direct"); two.Len() != 5 {
+		t.Errorf("two lists with a network in common: %d rules, want 5", two.Len())
+	}
+
+	// A list of keywords alone is a list; one whose keywords have changed is
+	// other rules; a file that is not there is said.
+	write("words.txt", "DOMAIN-KEYWORD,adserv\n")
+	before := rules(t, dir, "list,words.txt,block")
+	write("words.txt", "DOMAIN-KEYWORD,tracker\n")
+	if after := rules(t, dir, "list,words.txt,block"); after.Same(before) || after.Len() != 1 {
+		t.Errorf("a list of one keyword, changed: same %v, %d rules", after.Same(before), after.Len())
+	}
+	if err := NewRules().Add("list,nowhere.txt,block", dir); err == nil {
+		t.Error("a list that is not there was read")
+	}
+}
+
+// A list may be named by its address: the rule reads the copy kept of it
+// under fetched/, and is a rule of no names until there is one.
+func TestAListAtAnAddressIsReadFromItsCopy(t *testing.T) {
+	dir := t.TempDir()
+	const at = "https://lists.example.org/sets/ads.txt?v=1"
+	r := rules(t, dir, "list,"+at+",block", "suffix,kept.example,direct")
+	lists := r.Lists()
+	if len(lists) != 1 || !lists[0].Remote || !lists[0].Missing || lists[0].Value != at {
+		t.Fatalf("lists = %+v", lists)
+	}
+	if rel, err := filepath.Rel(filepath.Join(dir, "fetched"), lists[0].Path); err != nil || strings.ContainsAny(rel, `/\`) || !strings.HasPrefix(rel, "ads.txt-") {
+		t.Fatalf("the copy is kept at %s", lists[0].Path)
+	}
+	if got, _ := r.Match("ads.example"); got != None {
+		t.Fatalf("a list with no copy names %v", got)
+	}
+	// Another address, another copy, though the file is called the same.
+	other := rules(t, dir, "list,https://other.example.org/ads.txt,block").Lists()[0]
+	if other.Path == lists[0].Path {
+		t.Fatalf("two addresses share the copy %s", other.Path)
+	}
+
+	if err := os.MkdirAll(filepath.Dir(lists[0].Path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lists[0].Path, []byte("ads.example\nIP-CIDR,10.0.0.0/8\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	with := rules(t, dir, "list,"+at+",block", "suffix,kept.example,direct")
+	if got, _ := with.Match("x.ads.example"); got != Block {
+		t.Fatalf("with its copy the list names %v", got)
+	}
+	if l := with.Lists()[0]; l.Missing || len(l.Names) != 1 || len(l.Nets) != 1 || l.Verdict != Block {
+		t.Fatalf("lists = %+v", l)
+	}
+	// Its networks are part of what the rules are: another, and they are others.
+	if err := os.WriteFile(lists[0].Path, []byte("ads.example\nIP-CIDR,10.0.0.0/9\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if rules(t, dir, "list,"+at+",block", "suffix,kept.example,direct").Same(with) {
+		t.Fatal("rules whose list has another network are taken for the same")
+	}
+	if with.Same(r) {
+		t.Fatal("rules with a list's names and without them are taken for the same")
+	}
+	// A copy that cannot be read is said, as a file of the user's is.
+	if err := os.WriteFile(lists[0].Path, []byte("<html>sign in</html>\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewRules().Add("list,"+at+",block", dir); err == nil {
+		t.Fatal("a copy that is no list was read")
+	}
+
+	// Fetched in the clear, or by a scheme that is none, a list is refused,
+	// by the check that reads no list as by the reading.
+	for _, bad := range []string{"http://lists.example.org/ads.txt", "ftp://lists.example.org/ads.txt", "https:///ads.txt"} {
+		if err := NewRules().Add("list,"+bad+",block", dir); err == nil {
+			t.Errorf("Add took %q", bad)
+		}
+		if err := CheckRule("list," + bad + ",block"); err == nil {
+			t.Errorf("CheckRule took %q", bad)
+		}
+	}
+	if err := CheckRule("list," + at + ",block"); err != nil {
+		t.Errorf("CheckRule: %v", err)
+	}
 }
 
 func addrs(ttl uint32, list ...string) []addrTTL {
@@ -488,7 +651,7 @@ func testTable(t testing.TB) *table {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return newTable(direct, func(a netip.Addr) bool { return a == netip.MustParseAddr("203.0.113.99") })
+	return newTable(direct, func(a netip.Addr) bool { return a == netip.MustParseAddr("203.0.113.99") }, false)
 }
 
 func TestTableRoutesOnlyWhereNameAndAddressDisagree(t *testing.T) {

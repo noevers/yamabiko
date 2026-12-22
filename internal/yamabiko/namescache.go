@@ -33,7 +33,7 @@ const cacheMagic = "YNC1" // the format of the file
 
 type cacheFile struct {
 	// Fingerprint is of what the probes' findings depend on: the resolvers
-	// probed, the network asked for, and the addresses counted as China. A
+	// probed, the network asked for, and the addresses that go direct. A
 	// cache made under others is not used.
 	Fingerprint string       `json:"fingerprint"`
 	Saved       time.Time    `json:"saved"`
@@ -193,7 +193,7 @@ func (c *namesCache) load(desk *names.Desk) (int, error) {
 		return 0, err
 	}
 	if f.Fingerprint != c.fingerprint {
-		return 0, errors.New("made under other probe settings or another China set; not used")
+		return 0, errors.New("made under other probe settings or other direct networks; not used")
 	}
 	n := desk.Recall(f.Memory)
 	_, c.saved = desk.Remember()

@@ -5,7 +5,6 @@ package yamabiko
 import (
 	"log"
 	"net/netip"
-	"strings"
 
 	"github.com/AFK-in-RL/tsubasa/conf"
 	"github.com/AFK-in-RL/tsubasa/netcfg"
@@ -26,7 +25,7 @@ func setupLANGateway(doc *conf.Doc, tunName, tunAddr string) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	tunSubnet, _ := netip.ParsePrefix(strings.TrimSpace(tunAddr))
+	tunSubnet, _, _ := netcfg.TunAddrs(tunAddr) // the devices at home are carried by IPv4
 	lans := netcfg.LANGatewayNets(given, socks.LocalNets(), tunSubnet.Masked())
 	dns := netip.MustParseAddr("1.1.1.1")
 	if servers, _ := dnsServers(doc); len(servers) > 0 {

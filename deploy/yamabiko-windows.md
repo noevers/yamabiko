@@ -95,10 +95,21 @@ MASQUE UDP proxy. The link works in TUN mode; the SOCKS mode does not accept
   own server on is the default route of a hardware interface when there is one,
   so another VPN's adapter is not mistaken for it. Running two tunnels that
   both want the default route is still not something to do.
-- **fake-TCP transport is Linux-only for now.** Windows yamabiko can use
-  `transport = "udp"`, `"tcp"`, or `"auto"` (UDP then TCP stream fallback).
-  `faketcp` / `faketcp-auto` need the raw-socket + iptables implementation on
-  Linux.
+- **fake-TCP (`transport = "faketcp"` / `"faketcp-auto"`) needs WinDivert.**
+  Windows has no way for a program to send TCP segments of its own making and
+  keep the system's TCP from answering the server's; WinDivert's driver does
+  both. Download the official release (2.2.2,
+  <https://github.com/basil00/WinDivert/releases>) and copy
+  `x64\WinDivert.dll` and `x64\WinDivert64.sys` next to `yamabiko.exe`:
+  yamabiko loads the DLL from there by full path and from nowhere else. The DLL
+  installs the driver the first time it is used, so yamabiko must run as
+  administrator (TUN mode does already). The driver is signed (check with
+  `Get-AuthenticodeSignature WinDivert64.sys`); the DLL is not. The driver
+  takes only the segments of the one flow (the server's address and both
+  ports), and the system routes ours by their destination, so the route to
+  the server must leave by a physical adapter: TUN mode pins it there; with
+  another VPN's adapter holding the default route, the segments go into that
+  VPN instead. Windows dials only: the server runs on Linux.
 - **iOS** isn't covered by this CLI (it needs a Network Extension app).
 - **Gateway/server mode is Linux-only.** Run the tsubasa server (and any
   `-gateway`) on a Linux box; yamabiko on Windows is the client.

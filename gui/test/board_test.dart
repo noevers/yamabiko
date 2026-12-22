@@ -5,7 +5,7 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -182,6 +182,112 @@ final namesJson = {
         'count': 1,
       }
   ],
+};
+
+// A configuration as the form is given it: three servers taken apart, two
+// lanes, rules of both kinds, and what holds where a key is left out.
+const fieldsJson = <String, dynamic>{
+  'active': 'tokyo',
+  'exits': <String>[],
+  'nodes': [
+    'tsubasa://pw1@203.0.113.10:443?obfs=tls#sendai',
+    'tsubasa://pw2@203.0.113.7:443?look=quic&sni=www.example.org#tokyo',
+    'tsubasa://pw3@203.0.113.9:443?transport=tcp&sni=www.example.com#omiya',
+  ],
+  'node_specs': [
+    {
+      'name': 'sendai',
+      'server': '203.0.113.10:443',
+      'password': 'pw1',
+      'transport': 'udp',
+      'obfs': true,
+      'obfs_prefix': 'tls',
+      'sni': '',
+      'look': ''
+    },
+    {
+      'name': 'tokyo',
+      'server': '203.0.113.7:443',
+      'password': 'pw2',
+      'transport': 'udp',
+      'obfs': false,
+      'obfs_prefix': '',
+      'sni': 'www.example.org',
+      'look': 'quic'
+    },
+    {
+      'name': 'omiya',
+      'server': '203.0.113.9:443',
+      'password': 'pw3',
+      'transport': 'tcp',
+      'obfs': false,
+      'obfs_prefix': '',
+      'sni': 'www.example.com',
+      'look': ''
+    },
+  ],
+  'sub_url': 'https://sub.example/list',
+  'sub_updated': '2026-01-01T03:04:05Z',
+  'sub_nodes': ['tsubasa://pw1@203.0.113.10:443?obfs=tls#sendai'],
+  'has_password': true,
+  'defaults': {
+    'dns': ['1.1.1.1', '8.8.8.8'],
+    'names_domestic': ['223.5.5.5', '119.29.29.29'],
+    'names_probe': ['8.8.8.8', '8.8.4.4'],
+    'names_subnet': '101.80.0.0/24',
+    'names_serve_stale': '1h0m0s',
+  },
+  'tun_addr': '10.9.0.2/24',
+  'tun': 'yamabiko0',
+  'tun_mtu': 1380,
+  'mtu': 1452,
+  'socks_listen': '',
+  'dns': ['1.1.1.1', '8.8.8.8'],
+  'fec_enabled': true,
+  'fec_gen': 16,
+  'fec_min': 1,
+  'fec_target': 0.001,
+  'fec_harq': true,
+  'cc_enabled': false,
+  'obfs_enabled': true,
+  'obfs_prefix': 'tls',
+  'look': 'none',
+  'look_name': '',
+  'paths': 4,
+  'transport': 'udp',
+  'tcp_sni': '',
+  'tcp_insecure': false,
+  'policy': 'auto',
+  'window': 'auto',
+  'calibrate': true,
+  'pmtu': true,
+  'reorder': true,
+  'keepalive': '15s',
+  'hop': '10m',
+  'report': '',
+  'autotune': '',
+  'verbose': false,
+  'control': '127.0.0.1:9301',
+  'metrics': '',
+  'domestic': 'cn',
+  'direct': ['192.168.0.0/16'],
+  'route_ipv6': 'block',
+  'apps_enabled': true,
+  'apps_direct': ['game.exe'],
+  'apps_smart': ['browser.exe', 'mail.exe'],
+  'apps_proxy': ['updater.exe'],
+  'apps_smart_dns': '1.1.1.1',
+  'lanes': {'media': 'sendai', 'work': 'tokyo', 'games': 'omiya'},
+  'route_rules': [
+    'cidr,198.51.100.0/24,work',
+    'suffix,baidu.com,direct',
+    'suffix,windowsupdate.com,direct',
+    'keyword,tracker,block',
+    'list,media.txt,media',
+    'suffix,example.org,work',
+    'list,proxy.txt,proxy'
+  ],
+  'names_auto': true,
 };
 
 // How many polls a picture is drawn after, and the log it shows.
@@ -433,6 +539,67 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  testWidgets(
+      'each track is drawn with what it carried between polls, on one scale',
+      (tester) async {
+    bigWindow(tester);
+    // What the tracks have counted at each poll: (sent, received) for the
+    // four of statusJson. The third poll is made two seconds after the
+    // second; at the fourth the session was made anew and counts from nothing.
+    const counts = [
+      [(1000, 4000), (10, 10), (500, 1500), (40, 0)],
+      [(1100, 4400), (12, 12), (600, 1900), (40, 0)],
+      [(1500, 6000), (20, 20), (1700, 3900), (40, 0)],
+      [(30, 70), (1, 1), (20, 30), (0, 0)],
+    ];
+    var poll = 0;
+    var at = DateTime(2026, 1, 1, 12);
+    final api = Api('http://127.0.0.1:9301', client: MockClient((r) async {
+      if (r.url.path == '/status') {
+        final j = statusJson(tracks: true);
+        final paths = (j['paths'] as List).cast<Map<String, dynamic>>();
+        final now = counts[poll < counts.length ? poll : counts.length - 1];
+        for (var i = 0; i < paths.length; i++) {
+          paths[i]['sent'] = now[i].$1;
+          paths[i]['received'] = now[i].$2;
+        }
+        poll++;
+        return http.Response(jsonEncode(j), 200);
+      }
+      return http.Response('{}', 200);
+    }));
+    addTearDown(api.close);
+    await tester.pumpWidget(MaterialApp(
+        theme: buildTheme(const Look(0, false)),
+        home: HomeShell(api: api, now: () => at, findLauncher: false)));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    CarriedPainter drawn(int track) => tester
+        .widget<CustomPaint>(find.byKey(ValueKey('carried:$track')))
+        .painter! as CarriedPainter;
+    // One poll: nothing to take a difference of.
+    expect(drawn(0).samples, isEmpty);
+    // The panel asks every second; its clock says how long it has been.
+    for (final seconds in [1, 2, 1]) {
+      at = at.add(Duration(seconds: seconds));
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    expect(poll, 4);
+    // A second: datagrams both ways, by the time between the polls. The
+    // session made anew gives what it has counted since, not a fall below
+    // nothing.
+    expect(drawn(0).samples, [500.0, 1000.0, 100.0]);
+    expect(drawn(1).samples, [4.0, 8.0, 2.0]);
+    expect(drawn(2).samples, [500.0, 1550.0, 50.0]);
+    expect(drawn(3).samples, [0.0, 0.0, 0.0]);
+    // Every track against the most any of them carried.
+    for (var t = 0; t < 4; t++) {
+      expect(drawn(t).scale, 1550.0, reason: 'track $t');
+    }
+    await tester.pumpWidget(const SizedBox());
+  });
+
   group('pictures', () {
     setUpAll(() async {
       final root = Platform.environment['FLUTTER_ROOT'];
@@ -474,6 +641,7 @@ void main() {
       var polls = 0;
       var down = 3 * 1024 * 1024 * 1024, up = 12 * 1024 * 1024;
       var at = DateTime(2026, 1, 1, 12);
+      final counted = List.filled(4, (0, 0)); // each track's (sent, received)
       final api = Api('http://127.0.0.1:9301', client: MockClient((r) async {
         switch (r.url.path) {
           case '/status':
@@ -481,14 +649,37 @@ void main() {
             // 5.2 MB more down and 0.4 MB more up in the last second.
             polls++;
             final back = (pollsDrawn - polls).clamp(0, pollsDrawn);
-            down +=
+            final moreDown =
                 (5200000 * (1 - 0.62 * math.sin(back * 0.19).abs())).round();
-            up += (400000 * (1 + 1.9 * math.pow(math.sin(back * 0.11), 2)))
-                .round();
+            final moreUp =
+                (400000 * (1 + 1.9 * math.pow(math.sin(back * 0.11), 2)))
+                    .round();
+            down += moreDown;
+            up += moreUp;
             final j = statusJson(tracks: true, hops: true);
             (j['stats'] as Map<String, dynamic>)
               ..['bytes_down'] = down
               ..['bytes_up'] = up;
+            // The two tracks in service carry that between them, in shares
+            // that drift; the one in reserve has its measuring packets alone.
+            final share = 0.56 + 0.12 * math.sin(back * 0.07);
+            void carry(int track, num sent, num received) {
+              counted[track] = (
+                counted[track].$1 + sent.round(),
+                counted[track].$2 + received.round()
+              );
+            }
+
+            carry(0, moreUp / 1300 * share, moreDown / 1300 * share);
+            carry(
+                2, moreUp / 1300 * (1 - share), moreDown / 1300 * (1 - share));
+            carry(1, 3, 3);
+            final paths = (j['paths'] as List).cast<Map<String, dynamic>>();
+            for (var i = 0; i < paths.length; i++) {
+              paths[i]['sent'] = (paths[i]['sent'] as int) + counted[i].$1;
+              paths[i]['received'] =
+                  (paths[i]['received'] as int) + counted[i].$2;
+            }
             // The pictures show a configuration with lanes: two in service,
             // and one whose node is the exit that has not answered.
             j['version'] = '1.0.0-rc.2.5';
@@ -560,43 +751,7 @@ void main() {
                 ]),
                 200);
           case '/config/fields':
-            return http.Response(
-                jsonEncode({
-                  'active': 'tokyo',
-                  'exits': exits,
-                  'tun_mtu': 1380,
-                  'mtu': 1452,
-                  'fec_gen': 16,
-                  'fec_min': 1,
-                  'paths': 4,
-                  'transport': 'udp',
-                  'policy': 'auto',
-                  'window': 'auto',
-                  'calibrate': true,
-                  'pmtu': true,
-                  'reorder': true,
-                  'fec_enabled': true,
-                  'apps_enabled': true,
-                  'apps_direct': ['game.exe'],
-                  'apps_smart': ['browser.exe', 'mail.exe'],
-                  'apps_proxy': ['updater.exe'],
-                  'apps_smart_dns': '1.1.1.1',
-                  'lanes': {
-                    'media': 'sendai',
-                    'work': 'tokyo',
-                    'games': 'omiya'
-                  },
-                  'route_rules': [
-                    'suffix,baidu.com,direct',
-                    'suffix,windowsupdate.com,direct',
-                    'keyword,tracker,block',
-                    'list,media.txt,media',
-                    'suffix,example.org,work',
-                    'list,proxy.txt,proxy'
-                  ],
-                  'names_auto': true,
-                }),
-                200);
+            return http.Response(jsonEncode(fieldsJson), 200);
         }
         return http.Response('{}', 200);
       }));
@@ -624,6 +779,9 @@ void main() {
         await tester.tap(find.byType(TopTab).at(tab));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 300));
+        // A page's buttons take their colours over a moment once it has
+        // loaded: the picture is of them settled.
+        await tester.pump(const Duration(milliseconds: 400));
       }
       if (then != null) await then(tester);
       await tester.runAsync(() async {
@@ -644,6 +802,10 @@ void main() {
         'service, the whole page',
         (t) => picture(t, 'service-whole', const Look(0, false),
             size: const Size(1180, 1240)));
+    testWidgets(
+        'service, on a wide window',
+        (t) => picture(t, 'service-wide', const Look(0, false),
+            size: const Size(1680, 1240)));
     testWidgets('service, by night',
         (t) => picture(t, 'service-night', const Look(0, true)));
     // The panel as its own title bar, in Chinese.
@@ -690,6 +852,30 @@ void main() {
             tab: 5, then: openPhone));
     testWidgets('settings',
         (t) => picture(t, 'settings', const Look(0, false), tab: 6));
+    // Every section of the form, each as tall as it runs.
+    for (final (section, height) in [
+      ('routing', 1500.0),
+      ('names', 1100.0),
+      ('mode', 1200.0),
+      ('wire', 1700.0),
+      ('repair', 1100.0),
+      ('upkeep', 860.0)
+    ]) {
+      testWidgets(
+          'settings, $section',
+          (t) => picture(t, 'settings-$section', const Look(0, false),
+                  tab: 6, size: Size(1180, height), then: (t) async {
+                await t.tap(find.byKey(ValueKey('to:$section')));
+                await t.pump();
+                await t.pump(const Duration(milliseconds: 300));
+              }));
+    }
+    testWidgets(
+        'settings, on a narrow window',
+        (t) => picture(t, 'settings-narrow', const Look(0, false),
+            tab: 6, size: const Size(900, 900)));
+    testWidgets('settings, by night',
+        (t) => picture(t, 'settings-night', const Look(0, true), tab: 6));
   },
       skip: previewDir.isEmpty
           ? 'pass --dart-define=PREVIEW=<directory> to draw them'
@@ -855,6 +1041,29 @@ void startingTheCore() {
             windows: true,
             exists: (p) => p.endsWith('.exe')),
         isNull);
+  });
+
+  test('the panel asks yamabiko where its configuration says', () {
+    String? at(String toml, {bool windows = true}) => CoreLauncher.controlIn(
+        toml, windows ? r'C:\Apps\y\yamabiko.toml' : '/home/u/y/yamabiko.toml',
+        windows: windows);
+    expect(at('control = "unix:yamabiko.sock"\n'),
+        r'unix:C:\Apps\y\yamabiko.sock');
+    expect(at("control = 'unix:yamabiko.sock'  # beside it\n", windows: false),
+        'unix:/home/u/y/yamabiko.sock');
+    expect(at(r'control = "unix:D:\s\y.sock"'), r'unix:D:\s\y.sock');
+    expect(
+        at('control = "unix:/run/y.sock"', windows: false), 'unix:/run/y.sock');
+    expect(at('control = "127.0.0.1:9311"\r\n'), 'http://127.0.0.1:9311');
+    // None, an empty one, one in a comment or inside a table: none.
+    for (final none in [
+      'tun-addr = "10.9.0.2/24"\n',
+      'control = ""\n',
+      '# control = "127.0.0.1:9311"\n',
+      '[names]\ncontrol = "127.0.0.1:9311"\n',
+    ]) {
+      expect(at(none), isNull, reason: none);
+    }
   });
 
   test('a configuration needs rights unless it only listens as a proxy', () {

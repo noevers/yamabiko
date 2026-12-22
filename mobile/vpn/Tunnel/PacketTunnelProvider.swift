@@ -117,9 +117,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     settings.ipv4Settings = v4
 
     if wanted.ipv6 {
-      // IPv6 comes into the adapter too, where the core refuses it, so that
-      // nothing goes beside the tunnel and applications fall back to IPv4.
-      let v6 = NEIPv6Settings(addresses: ["fd79:616d:6162::2"], networkPrefixLengths: [64])
+      // IPv6 comes into the adapter too, so that nothing goes beside the
+      // tunnel. The core carries it where the config says so, and the adapter
+      // then has the address the config gives it; otherwise the core refuses
+      // it, applications fall back to IPv4, and any address will do.
+      let v6 = NEIPv6Settings(
+        addresses: [wanted.address6 ?? "fd79:616d:6162::2"],
+        networkPrefixLengths: [NSNumber(value: wanted.prefix6 ?? 64)])
       v6.includedRoutes = [NEIPv6Route.default()]
       settings.ipv6Settings = v6
     }
@@ -215,6 +219,8 @@ private struct Wanted: Decodable {
   let dns: [String]
   let outside: [String]
   let ipv6: Bool
+  let address6: String?
+  let prefix6: Int?
 
   init?(json: String) {
     guard let data = json.data(using: .utf8),

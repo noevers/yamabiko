@@ -17,9 +17,9 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:http/http.dart' as http;
+import 'package:http/io_client.dart';
 import 'package:launch_at_startup/launch_at_startup.dart';
 import 'package:tray_manager/tray_manager.dart';
 import 'package:window_manager/window_manager.dart';
@@ -30,13 +30,29 @@ import 'l10n.dart';
 import 'logs.dart';
 import 'namespage.dart';
 import 'rail.dart';
+import 'settingspage.dart';
 import 'theme.dart';
 import 'windowbar.dart';
 
-const String controlBase = String.fromEnvironment(
-  'YAMABIKO_CONTROL',
-  defaultValue: 'http://127.0.0.1:9301',
-);
+export 'settingspage.dart' show SettingsView;
+
+const String _controlGiven = String.fromEnvironment('YAMABIKO_CONTROL');
+
+/// Where the panel asks yamabiko: as YAMABIKO_CONTROL says, or as the
+/// configuration beside the panel does, read when the panel starts.
+final String controlBase = _controlGiven.isNotEmpty
+    ? _controlGiven
+    : _controlInConfig() ?? 'http://127.0.0.1:9301';
+
+String? _controlInConfig() {
+  try {
+    final config = Platform.environment['YAMABIKO_CONFIG'] ??
+        CoreLauncher.find(exists: (p) => true)!.config;
+    return CoreLauncher.controlIn(File(config).readAsStringSync(), config);
+  } catch (_) {
+    return null; // none there, or not ours to read
+  }
+}
 
 bool get _desktop => Platform.isWindows || Platform.isLinux || Platform.isMacOS;
 bool _desktopReady = false;
@@ -99,7 +115,9 @@ Future<void> main() async {
 // _setupTray installs the system-tray icon + menu (Show / Run at startup / Quit).
 Future<bool> _setupTray() async {
   try {
-    await trayManager.setIcon('assets/tray.ico');
+    // A Mac's menu bar takes a picture, not an icon file.
+    await trayManager
+        .setIcon(Platform.isMacOS ? 'assets/mark.png' : 'assets/tray.ico');
     await trayManager.setToolTip('yamabiko');
     await rebuildTrayMenu();
     return true;
@@ -116,9 +134,13 @@ Future<void> rebuildTrayMenu() async {
   await trayManager.setContextMenu(Menu(items: [
     MenuItem(key: 'show', label: tr('Show')),
     MenuItem.separator(),
-    MenuItem.checkbox(
-        key: 'startup', label: tr('Run at startup'), checked: startup),
-    MenuItem.separator(),
+    // On a Mac starting with the system is the system's to set (Login
+    // Items): the plugin's way needs code of its own in the runner.
+    if (!Platform.isMacOS) ...[
+      MenuItem.checkbox(
+          key: 'startup', label: tr('Run at startup'), checked: startup),
+      MenuItem.separator(),
+    ],
     MenuItem(key: 'quit', label: tr('Quit')),
   ]));
 }
@@ -154,6 +176,17 @@ class Api {
   final String base;
   final http.Client _client;
   Api(this.base, {http.Client? client}) : _client = client ?? http.Client();
+
+  /// The core at [address]: `unix:PATH`, a socket file, or `http://ADDRESS`.
+  factory Api.at(String address) {
+    if (!address.startsWith('unix:')) return Api(address);
+    final socket =
+        InternetAddress(address.substring(5), type: InternetAddressType.unix);
+    return Api('http://localhost',
+        client: IOClient(HttpClient()
+          ..connectionFactory =
+              (uri, proxyHost, proxyPort) => Socket.startConnect(socket, 0)));
+  }
 
   void close() => _client.close();
 
@@ -601,7 +634,7 @@ class HomeShell extends StatefulWidget {
 
 class _HomeShellState extends State<HomeShell>
     with TrayListener, WindowListener {
-  late final Api _api = widget.api ?? Api(controlBase);
+  late final Api _api = widget.api ?? Api.at(controlBase);
   int _index = 0;
   Status? _status;
   String? _error;
@@ -623,6 +656,7 @@ class _HomeShellState extends State<HomeShell>
   // The rates of the last two minutes, (down, up), for the chart.
   final List<(double, double)> _history = [];
   static const _historyLength = 120;
+  final Map<int, List<double>> _carried = {};
   int _misses = 0; // polls in a row that got no answer
   late final CoreLauncher? _launcher =
       widget.launcher ?? (widget.findLauncher ? CoreLauncher.find() : null);
@@ -687,12 +721,13 @@ class _HomeShellState extends State<HomeShell>
     _rateUp = _rateDown = null;
     _polledAt = null;
     _history.clear();
+    _carried.clear();
     _checks = const {};
     _checked = const [];
     _checkedAt = null;
   }
 
-  /// Starts yamabiko and reports its startup log if the control plane stays down.
+  /// Starts yamabiko and gives it a few seconds to come up before saying so.
   Future<void> _startCore() async {
     final launcher = _launcher;
     if (launcher == null || _starting) return;
@@ -706,19 +741,9 @@ class _HomeShellState extends State<HomeShell>
                 tr('yamabiko could not be started: {error}', {'error': e}))));
       }
     }
-    for (var i = 0; i < 24 && mounted && _status == null; i++) {
+    for (var i = 0; i < 12 && mounted && _status == null; i++) {
       await Future<void>.delayed(const Duration(milliseconds: 500));
       await _poll();
-    }
-    if (mounted && _status == null) {
-      final detail = await launcher.startupOutput() ??
-          'no control response from 127.0.0.1:9301 after 12 seconds';
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-            duration: const Duration(seconds: 12),
-            content: Text(tr('yamabiko could not be started: {error}',
-                {'error': detail}))));
-      }
     }
     if (mounted) setState(() => _starting = false);
   }
@@ -845,6 +870,20 @@ class _HomeShellState extends State<HomeShell>
             if (_history.length > _historyLength) _history.removeAt(0);
           } else {
             _rateUp = _rateDown = null;
+          }
+          if (prev != null && secs > 0.2) {
+            final before = {for (final t in prev.tracks) t.id: t};
+            _carried.removeWhere((id, _) => !s.tracks.any((t) => t.id == id));
+            for (final t in s.tracks) {
+              // A session made anew counts from nothing: what it has counted
+              // is then what it carried since.
+              final b = before[t.id];
+              final now = t.sent + t.received;
+              final was = b == null ? now : b.sent + b.received;
+              final samples = _carried.putIfAbsent(t.id, () => []);
+              samples.add((now >= was ? now - was : now) / secs);
+              if (samples.length > _historyLength) samples.removeAt(0);
+            }
           }
           _polledAt = now;
           _status = s;
@@ -1063,6 +1102,7 @@ class _HomeShellState extends State<HomeShell>
         rateUp: _rateUp,
         rateDown: _rateDown,
         history: List.of(_history),
+        carried: {for (final e in _carried.entries) e.key: List.of(e.value)},
         onStart: _launcher == null ? null : _startCore,
         starting: _starting,
         stoppedHere: _stoppedHere,
@@ -1321,6 +1361,9 @@ class DashboardView extends StatelessWidget {
   /// The rates before these, (down, up), oldest first.
   final List<(double, double)> history;
 
+  /// What each track carried over the same while, by its id, oldest first.
+  final Map<int, List<double>> carried;
+
   /// yamabiko is not answering because it was stopped from this panel.
   final bool stoppedHere;
 
@@ -1346,6 +1389,7 @@ class DashboardView extends StatelessWidget {
     this.rateUp,
     this.rateDown,
     this.history = const [],
+    this.carried = const {},
     this.onStart,
     this.starting = false,
     this.stoppedHere = false,
@@ -1399,10 +1443,16 @@ class DashboardView extends StatelessWidget {
                 onStart != null
                     ? tr('Starting it asks for administrator rights when its '
                         'configuration creates a network adapter.')
-                    : tr(
-                        'Start yamabiko with control = "127.0.0.1:9301" in its '
-                        'configuration. Put yamabiko and yamabiko.toml beside '
-                        'this panel and it can be started from here.'),
+                    : Platform.isMacOS
+                        ? tr('Start yamabiko with control = '
+                            '"unix:yamabiko.sock" in its configuration. Put '
+                            'yamabiko.toml in ~/Library/Application '
+                            'Support/yamabiko and it can be started from '
+                            'here.')
+                        : tr('Start yamabiko with control = '
+                            '"unix:yamabiko.sock" in its configuration. Put '
+                            'yamabiko and yamabiko.toml beside this panel '
+                            'and it can be started from here.'),
                 textAlign: TextAlign.center,
                 style: TextStyle(fontSize: 12, color: context.inkFaint)),
           ),
@@ -1504,7 +1554,7 @@ class DashboardView extends StatelessWidget {
                     'all': s.tracks.length
                   }),
                   style: TextStyle(fontSize: 12, color: context.inkSoft))),
-          TrackBoard(s.tracks),
+          TrackBoard(s.tracks, carried: carried),
         ],
         BarHeading(tr('Line')),
         RateChart(history),
@@ -1578,803 +1628,6 @@ class DashboardView extends StatelessWidget {
 
   static String _clock(DateTime t) =>
       '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}';
-}
-
-// ---------------------------------------------------------------------------
-// Settings — structured form (+ raw TOML)
-// ---------------------------------------------------------------------------
-
-const _textKeys = [
-  'active',
-  'tun_addr',
-  'tun',
-  'tcp_sni',
-  'socks_listen',
-  'window',
-  'keepalive',
-  'report',
-  'autotune',
-  'control',
-  'metrics'
-];
-const _numKeys = ['tun_mtu', 'mtu', 'fec_gen', 'fec_min', 'paths'];
-
-class SettingsView extends StatefulWidget {
-  final Api api;
-
-  /// Called when settings were written that yamabiko reads when it starts.
-  final VoidCallback? onSaved;
-  const SettingsView({super.key, required this.api, this.onSaved});
-  @override
-  State<SettingsView> createState() => _SettingsViewState();
-}
-
-class _SettingsViewState extends State<SettingsView> {
-  final Map<String, TextEditingController> _tc = {};
-  final TextEditingController _exits = TextEditingController();
-  final TextEditingController _nodes = TextEditingController();
-  final TextEditingController _lanes = TextEditingController();
-  final TextEditingController _direct = TextEditingController();
-  final TextEditingController _rules = TextEditingController();
-  final TextEditingController _raw = TextEditingController();
-  Map<String, dynamic> _f = {};
-  bool _loading = true, _saving = false, _rawMode = false, _rawLoaded = false;
-  bool _rawLoading = false;
-  String? _routeSelection;
-  String? _note;
-  bool _noteOk = true;
-
-  @override
-  void initState() {
-    super.initState();
-    for (final k in [..._textKeys, ..._numKeys]) {
-      _tc[k] = TextEditingController();
-    }
-    _load();
-  }
-
-  @override
-  void dispose() {
-    for (final c in _tc.values) {
-      c.dispose();
-    }
-    _exits.dispose();
-    _nodes.dispose();
-    _lanes.dispose();
-    _direct.dispose();
-    _rules.dispose();
-    _raw.dispose();
-    super.dispose();
-  }
-
-  /// Reads the configuration into the form. [keepNote] leaves the line under
-  /// the form saying what it says: the result of what led to this reload.
-  Future<void> _load({bool keepNote = false}) async {
-    if (!mounted) return;
-    setState(() => _loading = true);
-    try {
-      final f = await widget.api.getFields();
-      if (!mounted) return;
-      _f = f;
-      for (final k in _textKeys) {
-        _tc[k]!.text = (f[k] ?? '').toString();
-      }
-      for (final k in _numKeys) {
-        _tc[k]!.text = '${_i(f[k])}';
-      }
-      _exits.text = ((f['exits'] as List?) ?? const []).join('\n');
-      _nodes.text = ((f['nodes'] as List?) ?? const []).join('\n');
-      _lanes.text = [
-        for (final e in ((f['lanes'] as Map?) ?? const {}).entries)
-          '${e.key} = ${e.value}'
-      ].join('\n');
-      _direct.text = ((f['direct'] as List?) ?? const []).join('\n');
-      _rules.text = ((f['route_rules'] as List?) ?? const []).join('\n');
-      _routeSelection = null;
-      setState(() {
-        _loading = false;
-        if (!keepNote) _note = null;
-      });
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _loading = false;
-        _note = tr('load failed: {error}', {'error': e});
-        _noteOk = false;
-      });
-    }
-  }
-
-  List<String> _lines(TextEditingController c) => c.text
-      .split('\n')
-      .map((s) => s.trim())
-      .where((s) => s.isNotEmpty)
-      .toList();
-
-  Future<void> _save() async {
-    setState(() => _saving = true);
-    try {
-      final out = Map<String, dynamic>.from(_f);
-      for (final k in _textKeys) {
-        out[k] = _tc[k]!.text.trim();
-      }
-      for (final k in _numKeys) {
-        final value = int.tryParse(_tc[k]!.text.trim());
-        if (value == null) {
-          throw FormatException(tr('{key} must be an integer', {'key': k}));
-        }
-        out[k] = value;
-      }
-      out['exits'] = _lines(_exits);
-      out['nodes'] = _lines(_nodes);
-      final lanes = <String, String>{};
-      for (final line in _lines(_lanes)) {
-        final at = line.indexOf('=');
-        final name = at < 0 ? '' : line.substring(0, at).trim();
-        final node =
-            at < 0 ? '' : line.substring(at + 1).trim().replaceAll('"', '');
-        if (name.isEmpty || node.isEmpty) {
-          throw FormatException(
-              tr('"{line}" is not a lane: write name = node', {'line': line}));
-        }
-        lanes[name] = node;
-      }
-      if (lanes.isEmpty) {
-        out.remove('lanes');
-      } else {
-        out['lanes'] = lanes;
-      }
-      out['direct'] = _lines(_direct);
-      out['route_rules'] = _lines(_rules);
-      final note = await widget.api.saveFields(out);
-      widget.onSaved?.call();
-      if (!mounted) return;
-      setState(() {
-        _note = note.isEmpty ? tr('saved') : note;
-        _noteOk = true;
-      });
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _note = '$e';
-        _noteOk = false;
-      });
-    } finally {
-      if (mounted) setState(() => _saving = false);
-    }
-  }
-
-  Future<void> _enterRaw() async {
-    if (_rawLoading || _saving) return;
-    setState(() {
-      _rawMode = true;
-      _rawLoaded = false;
-      _rawLoading = true;
-      _note = null;
-    });
-    try {
-      final raw = await widget.api.getRaw();
-      if (!mounted) return;
-      _raw.text = raw;
-      setState(() => _rawLoaded = true);
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _note = tr('load failed: {error}', {'error': e});
-        _noteOk = false;
-      });
-    } finally {
-      if (mounted) setState(() => _rawLoading = false);
-    }
-  }
-
-  Future<void> _saveRaw() async {
-    if (!_rawLoaded || _rawLoading || _saving) return;
-    setState(() => _saving = true);
-    try {
-      final note = await widget.api.saveRaw(_raw.text);
-      widget.onSaved?.call();
-      if (!mounted) return;
-      setState(() {
-        _note = note.isEmpty ? tr('saved') : note;
-        _noteOk = true;
-      });
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _note = '$e';
-        _noteOk = false;
-      });
-    } finally {
-      if (mounted) setState(() => _saving = false);
-    }
-  }
-
-  Future<void> _importSub() async {
-    // What the configuration remembers of its subscription, if it has one.
-    final known = (_f['sub_url'] ?? '').toString();
-    final count = ((_f['sub_nodes'] as List?) ?? const []).length;
-    final updated = whenText((_f['sub_updated'] ?? '').toString());
-    final ctrl = TextEditingController(text: known);
-    final url = await showDialog<String>(
-      context: context,
-      builder: (c) => AlertDialog(
-        title: Text(tr('Subscription')),
-        content: SizedBox(
-          width: 460,
-          child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                TextField(
-                  key: const ValueKey('sub-url'),
-                  controller: ctrl,
-                  autofocus: known.isEmpty,
-                  decoration: InputDecoration(
-                      labelText: tr('Address'),
-                      hintText: tr('https://… a list of tsubasa:// nodes')),
-                ),
-                const SizedBox(height: 12),
-                if (known.isNotEmpty)
-                  Text(
-                      count == 1
-                          ? tr('1 node from it, last fetched {when}',
-                              {'when': updated})
-                          : tr('{n} nodes from it, last fetched {when}',
-                              {'n': count, 'when': updated}),
-                      key: const ValueKey('sub-state'),
-                      style: TextStyle(fontSize: 13, color: c.ink)),
-                const SizedBox(height: 6),
-                Text(
-                    tr('Fetching replaces the nodes this subscription gave '
-                        'before with the ones it gives now. Nodes added by hand '
-                        'stay.'),
-                    style: TextStyle(fontSize: 12, color: c.inkSoft)),
-              ]),
-        ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(c), child: Text(tr('Cancel'))),
-          FilledButton(
-              onPressed: () => Navigator.pop(c, ctrl.text.trim()),
-              child: Text(known.isEmpty ? tr('Fetch') : tr('Update'))),
-        ],
-      ),
-    );
-    ctrl.dispose();
-    if (!mounted) return;
-    if (url == null || url.isEmpty) return;
-    setState(() {
-      _note = tr('fetching the subscription…');
-      _noteOk = true;
-    });
-    try {
-      final res = await widget.api.importSubscription(url);
-      widget.onSaved?.call();
-      if (!mounted) return;
-      setState(() {
-        _note = res.isEmpty ? tr('fetched') : res;
-        _noteOk = true;
-      });
-      await _load(keepNote: true);
-    } catch (e) {
-      if (mounted) {
-        setState(() {
-          _note = tr(
-              'the subscription could not be fetched: {error}', {'error': e});
-          _noteOk = false;
-        });
-      }
-    }
-  }
-
-  Future<void> _testNodes() async {
-    setState(() {
-      _note = tr('testing nodes…');
-      _noteOk = true;
-    });
-    try {
-      final res = await widget.api.testNodes();
-      if (!mounted) return;
-      await showDialog<void>(
-        context: context,
-        builder: (c) => AlertDialog(
-          title: Text(tr('Service status')),
-          content: SizedBox(
-            width: 360,
-            child: res.isEmpty
-                ? Text(tr('no nodes configured'))
-                : Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: res.map((e) {
-                      final n = (e as Map).cast<String, dynamic>();
-                      final ok = (n['ok'] ?? false) as bool;
-                      return ListTile(
-                        dense: true,
-                        leading: ServiceMark(
-                            ok ? Service.normal : Service.suspended,
-                            size: 20),
-                        title: Text('${n['name'] ?? n['server']}'),
-                        trailing: Text(
-                            ok ? '${n['rtt_ms']} ms' : tr('no answer'),
-                            style: const TextStyle(fontSize: 12)),
-                      );
-                    }).toList(),
-                  ),
-          ),
-          actions: [
-            TextButton(
-                onPressed: () => Navigator.pop(c), child: Text(tr('Close'))),
-          ],
-        ),
-      );
-      if (mounted) setState(() => _note = null);
-    } catch (e) {
-      if (mounted) {
-        setState(() {
-          _note = tr('node test failed: {error}', {'error': e});
-          _noteOk = false;
-        });
-      }
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(28, 18, 28, 16),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Row(children: [
-          SegmentedButton<bool>(
-            segments: [
-              ButtonSegment(
-                  value: false,
-                  label: Text(tr('Form')),
-                  icon: const Icon(Icons.tune)),
-              ButtonSegment(
-                  value: true,
-                  label: Text(tr('Raw TOML')),
-                  icon: const Icon(Icons.code)),
-            ],
-            selected: {_rawMode},
-            onSelectionChanged: (_saving || _rawLoading)
-                ? null
-                : (s) {
-                    final raw = s.first;
-                    if (raw) {
-                      _enterRaw();
-                    } else {
-                      setState(() => _rawMode = false);
-                      _load(); // raw edits may have changed the persisted config
-                    }
-                  },
-          ),
-          const Spacer(),
-          TextButton.icon(
-              onPressed:
-                  (_loading || _saving || _rawLoading) ? null : _importSub,
-              icon: const Icon(Icons.cloud_download_outlined, size: 18),
-              label: Text(tr('Subscription'))),
-          const SizedBox(width: 8),
-          TextButton.icon(
-              onPressed:
-                  (_loading || _saving || _rawLoading) ? null : _testNodes,
-              icon: const Icon(Icons.speed_outlined, size: 18),
-              label: Text(tr('Test'))),
-          const SizedBox(width: 8),
-          if (!_rawMode)
-            TextButton.icon(
-                onPressed: (_loading || _saving) ? null : _load,
-                icon: const Icon(Icons.refresh, size: 18),
-                label: Text(tr('Reload'))),
-          const SizedBox(width: 8),
-          FilledButton.icon(
-            onPressed: (_loading || _saving || (_rawMode && !_rawLoaded))
-                ? null
-                : (_rawMode ? _saveRaw : _save),
-            icon: _saving
-                ? const SizedBox(
-                    width: 16,
-                    height: 16,
-                    child: CircularProgressIndicator(strokeWidth: 2))
-                : const Icon(Icons.save, size: 18),
-            label: Text(tr('Save')),
-          ),
-        ]),
-        const SizedBox(height: 12),
-        Expanded(child: _rawMode ? _rawEditor() : _form()),
-        if (_note != null) ...[
-          const SizedBox(height: 10),
-          Row(children: [
-            Icon(_noteOk ? Icons.check_circle : Icons.error,
-                size: 16, color: _noteOk ? context.running : context.stopped),
-            const SizedBox(width: 6),
-            Expanded(
-                child: Text(_note!,
-                    style: TextStyle(
-                        fontSize: 12,
-                        color: _noteOk ? context.inkSoft : context.stopped))),
-          ]),
-        ],
-      ]),
-    );
-  }
-
-  Widget _rawEditor() => Card(
-        child: !_rawLoaded
-            ? Center(
-                child: _rawLoading
-                    ? const CircularProgressIndicator()
-                    : TextButton(
-                        onPressed: _enterRaw,
-                        child: Text(tr('Retry loading config'))))
-            : Padding(
-                padding: const EdgeInsets.all(12),
-                child: TextField(
-                  controller: _raw,
-                  expands: true,
-                  maxLines: null,
-                  style: const TextStyle(
-                      fontFamily: 'monospace', fontSize: 13, height: 1.4),
-                  decoration: const InputDecoration.collapsed(
-                      hintText: '# yamabiko.toml'),
-                ),
-              ),
-      );
-
-  Widget _form() {
-    if (_loading) return const Center(child: CircularProgressIndicator());
-    return ListView(children: [
-      _quickSetup(),
-      const SizedBox(height: 12),
-      ExpansionTile(
-        tilePadding: EdgeInsets.zero,
-        title: Text(tr('Advanced settings')),
-        subtitle: Text(tr('MTU, FEC, transport defaults and custom routes')),
-        children: _advancedSetup(),
-      ),
-      const SizedBox(height: 8),
-    ]);
-  }
-
-  Widget _quickSetup() => Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          _section(tr('Quick setup')),
-          Text(tr('Paste a tsubasa:// share link for each server. The password, '
-              'transport and obfuscation settings are carried by the link.'),
-              style: TextStyle(fontSize: 12, color: context.inkSoft)),
-          const SizedBox(height: 8),
-          _nodeList(),
-          const SizedBox(height: 12),
-          _section(tr('Routing mode')),
-          DropdownButtonFormField<String>(
-            initialValue: _routeMode(),
-            decoration: InputDecoration(
-                labelText: tr('How should traffic be routed?'), isDense: true),
-            items: [
-              DropdownMenuItem(
-                  value: 'split', child: Text(tr('Smart split (recommended)'))),
-              DropdownMenuItem(
-                  value: 'global', child: Text(tr('Global proxy'))),
-              DropdownMenuItem(
-                  value: 'custom', child: Text(tr('Custom rules'))),
-            ],
-            onChanged: (v) {
-              if (v == null) return;
-              setState(() {
-                _routeSelection = v;
-                if (v == 'split') _f['china_direct'] = true;
-                if (v == 'global') _f['china_direct'] = false;
-              });
-            },
-          ),
-          const SizedBox(height: 6),
-          Text(_routeHint(),
-              style: TextStyle(fontSize: 12, color: context.inkSoft)),
-        ],
-      );
-
-  String _routeMode() {
-    if (_routeSelection != null) return _routeSelection!;
-    if (_direct.text.trim().isNotEmpty || _rules.text.trim().isNotEmpty) {
-      return 'custom';
-    }
-    return _f['china_direct'] == true ? 'split' : 'global';
-  }
-
-  String _routeHint() {
-    switch (_routeMode()) {
-      case 'global':
-        return tr('All IPv4 traffic uses the selected server. IPv6 remains blocked by default.');
-      case 'custom':
-        return tr('Your advanced CIDR and domain rules are active.');
-      default:
-        return tr('Mainland China IPs go direct; other IPv4 traffic uses the selected server.');
-    }
-  }
-
-  List<String> _configuredNodeURIs() {
-    final nodes = _lines(_nodes);
-    if (nodes.isNotEmpty) return nodes;
-    return _lines(_exits);
-  }
-
-  String _nodeName(String uri) {
-    final parsed = Uri.tryParse(uri);
-    if (parsed != null && parsed.fragment.isNotEmpty) return parsed.fragment;
-    if (parsed != null && parsed.host.isNotEmpty) {
-      return parsed.hasPort ? '${parsed.host}:${parsed.port}' : parsed.host;
-    }
-    final eq = uri.indexOf('=');
-    return eq > 0 ? uri.substring(0, eq).trim() : uri;
-  }
-
-  String _nodeSummary(String uri) {
-    final parsed = Uri.tryParse(uri);
-    if (parsed == null || parsed.host.isEmpty) return uri;
-    final transport = parsed.queryParameters['transport'] ?? 'udp';
-    final address = parsed.hasPort ? '${parsed.host}:${parsed.port}' : parsed.host;
-    return '$address · $transport';
-  }
-
-  Widget _nodeList() {
-    final nodes = _configuredNodeURIs();
-    return Card(
-      margin: EdgeInsets.zero,
-      child: Padding(
-        padding: const EdgeInsets.all(10),
-        child: Column(
-          children: [
-            if (nodes.isEmpty)
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 12),
-                child: Text(tr('No server nodes yet. Add a share link or import a subscription.'),
-                    style: TextStyle(color: context.inkSoft)),
-              )
-            else
-              for (final uri in nodes)
-                ListTile(
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
-                  leading: Radio<String>(
-                    value: _nodeName(uri),
-                    groupValue: (_f['active'] ?? '').toString().isEmpty
-                        ? _nodeName(nodes.first)
-                        : _f['active'].toString(),
-                    onChanged: (name) => setState(() => _f['active'] = name),
-                  ),
-                  title: Text(_nodeName(uri)),
-                  subtitle: Text(_nodeSummary(uri),
-                      maxLines: 1, overflow: TextOverflow.ellipsis),
-                  trailing: IconButton(
-                    tooltip: tr('Remove'),
-                    icon: const Icon(Icons.delete_outline),
-                    onPressed: () => setState(() {
-                      final kept = nodes.where((n) => n != uri).toList();
-                      final target = _lines(_nodes).isNotEmpty ? _nodes : _exits;
-                      target.text = kept.join('\n');
-                      if (kept.isEmpty) {
-                        _f['active'] = '';
-                      } else if (_f['active'] == _nodeName(uri)) {
-                        _f['active'] = _nodeName(kept.first);
-                      }
-                    }),
-                  ),
-                ),
-            const SizedBox(height: 4),
-            Row(children: [
-              Expanded(
-                child: OutlinedButton.icon(
-                  onPressed: _addNode,
-                  icon: const Icon(Icons.add_link, size: 18),
-                  label: Text(tr('Add share link')),
-                ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: OutlinedButton.icon(
-                  onPressed: _addNodeFromClipboard,
-                  icon: const Icon(Icons.content_paste_go_outlined, size: 18),
-                  label: Text(tr('Add from clipboard')),
-                ),
-              ),
-            ]),
-            const SizedBox(height: 8),
-            SizedBox(
-              width: double.infinity,
-              child: OutlinedButton.icon(
-                onPressed: _importSub,
-                icon: const Icon(Icons.cloud_download_outlined, size: 18),
-                label: Text(tr('Import subscription')),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Future<void> _addNode() async {
-    final ctrl = TextEditingController();
-    final uri = await showDialog<String>(
-      context: context,
-      builder: (c) => AlertDialog(
-        title: Text(tr('Add server node')),
-        content: SizedBox(
-          width: 520,
-          child: TextField(
-            controller: ctrl,
-            autofocus: true,
-            minLines: 2,
-            maxLines: 4,
-            decoration: InputDecoration(
-                labelText: tr('Share link'),
-                hintText: 'tsubasa://password@server:15300#Tokyo'),
-          ),
-        ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(c), child: Text(tr('Cancel'))),
-          FilledButton(
-              onPressed: () => Navigator.pop(c, ctrl.text.trim()),
-              child: Text(tr('Add'))),
-        ],
-      ),
-    );
-    ctrl.dispose();
-    if (!mounted || uri == null || uri.isEmpty) return;
-    _addNodeLinks(uri);
-  }
-
-  Future<void> _addNodeFromClipboard() async {
-    try {
-      final data = await Clipboard.getData(Clipboard.kTextPlain);
-      if (!mounted) return;
-      final text = data?.text?.trim() ?? '';
-      if (text.isEmpty) {
-        setState(() {
-          _note = tr('Clipboard has no text to add.');
-          _noteOk = false;
-        });
-        return;
-      }
-      _addNodeLinks(text);
-    } on PlatformException {
-      if (!mounted) return;
-      setState(() {
-        _note = tr('Could not read the clipboard.');
-        _noteOk = false;
-      });
-    }
-  }
-
-  void _addNodeLinks(String uri) {
-    final links = uri
-        .split(RegExp(r'[\r\n]+'))
-        .map((e) => e.trim())
-        .where((e) => e.isNotEmpty)
-        .toList();
-    if (links.any((e) => !e.startsWith('tsubasa://'))) {
-      setState(() {
-        _note = tr('A node must start with tsubasa://');
-        _noteOk = false;
-      });
-      return;
-    }
-    final old = _lines(_nodes);
-    final added = [...old, for (final link in links) if (!old.contains(link)) link];
-    setState(() {
-      _nodes.text = added.join('\n');
-      if ((_f['active'] ?? '').toString().isEmpty && added.isNotEmpty) {
-        _f['active'] = _nodeName(added.first);
-      }
-      _note = tr('Node added. Save to apply it.');
-      _noteOk = true;
-    });
-  }
-
-  List<Widget> _advancedSetup() => [
-        _section(tr('Legacy exits and custom routing')),
-        _multi(_exits, tr('Legacy exits (one "name=host:port" per line)')),
-        _multi(_nodes, tr('Node links (advanced text editor)')),
-        _txt('active', tr('Active node'), hint: tr('node name')),
-        _multi(_lanes, tr('Lanes (advanced)')),
-        _sw('china_direct', tr('Keep China direct'),
-            tr('China IPs bypass the tunnel (embedded chnroute)')),
-        _multi(_direct, tr('Extra direct CIDRs (one per line)')),
-        _multi(_rules, tr('Route rules (advanced)')),
-        _section(tr('Interface')),
-        Row(children: [
-          Expanded(child: _txt('tun_addr', tr('TUN address'), hint: '10.9.0.2/24')),
-          const SizedBox(width: 12),
-          Expanded(child: _txt('tun', tr('TUN name'))),
-        ]),
-        Row(children: [
-          Expanded(child: _txt('tun_mtu', 'TUN MTU')),
-          const SizedBox(width: 12),
-          Expanded(child: _txt('mtu', tr('Wire MTU'))),
-        ]),
-        _section(tr('Transport defaults')),
-        _dd('transport', tr('Wire transport'), const ['udp', 'tcp', 'reality', 'quic', 'auto', 'faketcp', 'faketcp-auto']),
-        Row(children: [
-          Expanded(child: _txt('tcp_sni', 'TCP/TLS SNI', hint: tr('blank = plain TCP'))),
-          const SizedBox(width: 12),
-          Expanded(child: _txt('socks_listen', tr('SOCKS listen'), hint: tr('blank = TUN mode'))),
-        ]),
-        _sw('tcp_insecure', tr('TCP insecure TLS'), tr('skip certificate verification for self-signed stream exits')),
-        _txt('window', tr('Drop window'), hint: 'auto | LO-HI | none'),
-        _dd('policy', tr('Reshape policy'), const ['auto', 'padup', 'split']),
-        _sw('calibrate', tr('Self-calibrate'), tr('discover + track the drop window')),
-        _sw('pmtu', tr('PMTU discovery'), tr('find the largest non-fragmenting size')),
-        _sw('reorder', tr('Reorder buffer'), tr('resequence tunnel DATA before the inner TCP sees it')),
-        _txt('paths', tr('Paths'), hint: tr('1 = one socket; 4 = four source ports, best ones used')),
-        _section(tr('Error correction')),
-        _sw('fec_enabled', tr('Forward error correction'), tr('recover loss without retransmits (set on both ends)')),
-        Row(children: [
-          Expanded(child: _txt('fec_gen', tr('Sources / generation'))),
-          const SizedBox(width: 12),
-          Expanded(child: _txt('fec_min', tr('Baseline repairs'))),
-        ]),
-        _section(tr('Congestion control')),
-        _sw('cc_enabled', tr('Copa pacing'), tr('delay-based, loss-insensitive (both ends)')),
-        _sw('cc_compete', tr('Competitive mode'), tr('hold share vs buffer-fillers')),
-        _section(tr('Obfuscation')),
-        _sw('obfs_enabled', tr('Obfuscation'), tr('PSK-keyed wire (set on both ends)')),
-        _dd('obfs_prefix', tr('Obfuscation prefix'), const ['none', 'tls']),
-        _section(tr('Tuning and endpoints')),
-        _txt('autotune', tr('Autotune interval'), hint: tr('e.g. 30m (blank = off)')),
-        _txt('keepalive', tr('Keepalive'), hint: tr('e.g. 15s')),
-        _txt('report', tr('Scorecard interval'), hint: tr('e.g. 1h (blank = off)')),
-        _txt('control', tr('Control endpoint'), hint: '127.0.0.1:9301'),
-        _txt('metrics', tr('Metrics endpoint'), hint: tr('blank = off')),
-      ];
-
-  Widget _section(String s) => BarHeading(s);
-
-  Widget _txt(String key, String label, {String hint = ''}) => Padding(
-        padding: const EdgeInsets.symmetric(vertical: 6),
-        child: TextField(
-          controller: _tc[key],
-          decoration:
-              InputDecoration(labelText: label, hintText: hint, isDense: true),
-        ),
-      );
-
-  Widget _multi(TextEditingController c, String label) => Padding(
-        padding: const EdgeInsets.symmetric(vertical: 6),
-        child: TextField(
-          controller: c,
-          minLines: 2,
-          maxLines: 5,
-          decoration: InputDecoration(labelText: label, isDense: true),
-        ),
-      );
-
-  Widget _sw(String key, String label, String sub) => SwitchListTile(
-        contentPadding: EdgeInsets.zero,
-        value: _f[key] == true,
-        onChanged: (v) => setState(() => _f[key] = v),
-        title: Text(label, style: const TextStyle(fontSize: 14)),
-        subtitle:
-            Text(sub, style: TextStyle(fontSize: 11, color: context.inkSoft)),
-        dense: true,
-      );
-
-  Widget _dd(String key, String label, List<String> opts) {
-    final cur = (_f[key] ?? opts.first).toString();
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 6),
-      child: DropdownButtonFormField<String>(
-        initialValue: opts.contains(cur) ? cur : opts.first,
-        decoration: InputDecoration(labelText: label, isDense: true),
-        items: opts
-            .map((o) => DropdownMenuItem(value: o, child: Text(o)))
-            .toList(),
-        onChanged: (v) => setState(() => _f[key] = v),
-      ),
-    );
-  }
 }
 
 // ---------------------------------------------------------------------------

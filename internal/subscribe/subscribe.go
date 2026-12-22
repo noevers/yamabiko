@@ -5,7 +5,7 @@
 // tsubasa:// URI; a subscription is a (usually base64-wrapped) list of them,
 // fetched from a URL. The client imports a subscription into its exit list.
 //
-//	tsubasa://PASSWORD@host:port?obfs=tls&transport=tcp&sni=www.example.com#Tokyo
+//	tsubasa://PASSWORD@host:port?obfs=tls&transport=tcp&sni=www.example.com#Main
 package subscribe
 
 import (
@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -28,16 +29,18 @@ const (
 
 // Node is one importable tsubasa exit.
 type Node struct {
-	Name        string `json:"name"`
-	Server      string `json:"server"` // host:port
-	Password    string `json:"password"`
-	Transport   string `json:"transport"`   // "udp" (default), "tcp", "reality", "quic", "faketcp", or "faketcp-auto"
-	Obfs        bool   `json:"obfs"`        // outer obfuscation on
-	ObfsPrefix  string `json:"obfs_prefix"` // "tls" / "none"
-	SNI         string `json:"sni"`         // TLS server name (tcp transport)
-	PublicKey   string `json:"public_key"`  // REALITY server X25519 public key
-	ShortID     string `json:"short_id"`    // REALITY 16-hex-digit short ID
-	Fingerprint string `json:"fingerprint"` // REALITY ClientHello fingerprint
+	Name       string `json:"name"`
+	Server     string `json:"server"` // host:port
+	Password   string `json:"password"`
+	Transport  string `json:"transport"`   // "udp" (default), "tcp", "faketcp", or "faketcp-auto"
+	Obfs       bool   `json:"obfs"`        // outer obfuscation on
+	ObfsPrefix string `json:"obfs_prefix"` // "tls" / "none"
+	SNI        string `json:"sni"`         // the server name asked for: TLS's (tcp transport), or the look's
+	Look       string `json:"look"`        // "", "quic" (udp transport) or "tls" (tcp): the browser's handshake a session opens as, in the obfuscation's place
+	// Via is the password of a chain of relays that carries the session: Server
+	// is then its first relay, and the session under Password is with the server
+	// at its end. Transport, obfuscation and look are the first hop's.
+	Via string `json:"via,omitempty"`
 }
 
 // ParseURI parses one tsubasa:// share-link.
@@ -62,14 +65,13 @@ func ParseURI(s string) (Node, error) {
 	}
 	q := u.Query()
 	n := Node{
-		Name:        u.Fragment,
-		Server:      u.Host,
-		Transport:   strings.ToLower(q.Get("transport")),
-		ObfsPrefix:  strings.ToLower(q.Get("obfs")),
-		SNI:         q.Get("sni"),
-		PublicKey:   q.Get("pbk"),
-		ShortID:     q.Get("sid"),
-		Fingerprint: q.Get("fp"),
+		Name:       u.Fragment,
+		Server:     u.Host,
+		Transport:  strings.ToLower(q.Get("transport")),
+		ObfsPrefix: strings.ToLower(q.Get("obfs")),
+		SNI:        q.Get("sni"),
+		Look:       strings.ToLower(q.Get("look")),
+		Via:        q.Get("via"),
 	}
 	if u.User != nil {
 		n.Password = u.User.Username()
@@ -81,18 +83,12 @@ func ParseURI(s string) (Node, error) {
 		n.Transport = "udp"
 	}
 	switch n.Transport {
-	case "udp", "tcp", "reality", "quic", "faketcp", "faketcp-auto":
+	case "udp", "tcp", "faketcp", "faketcp-auto":
 	default:
 		return Node{}, fmt.Errorf("subscribe: bad transport %q", n.Transport)
 	}
-	if n.Transport == "reality" && (strings.TrimSpace(n.SNI) == "" || strings.TrimSpace(n.PublicKey) == "" || strings.TrimSpace(n.ShortID) == "") {
-		return Node{}, fmt.Errorf("subscribe: REALITY nodes require sni, pbk, and sid")
-	}
-	if n.Transport == "quic" && strings.TrimSpace(n.SNI) == "" {
-		return Node{}, fmt.Errorf("subscribe: QUIC nodes require sni")
-	}
-	if n.Fingerprint != "" && n.Fingerprint != "chrome" && n.Fingerprint != "firefox" {
-		return Node{}, fmt.Errorf("subscribe: fingerprint must be chrome or firefox")
+	if n.Via != "" && n.Transport == "tcp" {
+		return Node{}, fmt.Errorf("subscribe: via is a chain of relays, which carries datagrams: not over transport=tcp")
 	}
 	switch n.ObfsPrefix {
 	case "", "none", "tls":
@@ -100,6 +96,27 @@ func ParseURI(s string) (Node, error) {
 		return Node{}, fmt.Errorf("subscribe: bad obfs %q", n.ObfsPrefix)
 	}
 	n.Obfs = n.ObfsPrefix != "" && n.ObfsPrefix != "none"
+	switch n.Look {
+	case "":
+	case "quic", "tls":
+		// The look is a browser's handshake to a site's name, QUIC over UDP and
+		// TLS over TCP, and stands where the obfuscation would: a link that says
+		// more than one of these is mistaken, and a client that guessed which was
+		// meant would dial the wrong thing.
+		// quic where the session opens over UDP, tls where it opens over TCP or
+		// under TCP headers.
+		transports := map[string][]string{"quic": {"udp", "faketcp-auto"}, "tls": {"tcp", "faketcp"}}[n.Look]
+		switch {
+		case n.SNI == "":
+			return Node{}, fmt.Errorf("subscribe: look=%s needs sni, the server name to ask for", n.Look)
+		case !slices.Contains(transports, n.Transport):
+			return Node{}, fmt.Errorf("subscribe: look=%s is for the transports %v, not %q", n.Look, transports, n.Transport)
+		case n.Obfs:
+			return Node{}, fmt.Errorf("subscribe: look=%s takes the obfuscation's place; the link has both", n.Look)
+		}
+	default:
+		return Node{}, fmt.Errorf("subscribe: bad look %q", n.Look)
+	}
 	if n.Name == "" {
 		n.Name = u.Host // include the port so unnamed nodes on one host stay distinct
 	}
@@ -126,14 +143,11 @@ func (n Node) URI() string {
 	if n.SNI != "" {
 		q.Set("sni", n.SNI)
 	}
-	if n.PublicKey != "" {
-		q.Set("pbk", n.PublicKey)
+	if n.Look != "" {
+		q.Set("look", n.Look)
 	}
-	if n.ShortID != "" {
-		q.Set("sid", n.ShortID)
-	}
-	if n.Fingerprint != "" {
-		q.Set("fp", n.Fingerprint)
+	if n.Via != "" {
+		q.Set("via", n.Via)
 	}
 	u.RawQuery = q.Encode()
 	return u.String()

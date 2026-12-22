@@ -17,9 +17,10 @@ import (
 
 // iphlpapi table classes / address families (winternl + iprtrmib.h).
 const (
-	afInet                = 2 // AF_INET
-	tcpTableOwnerPIDAll   = 5 // TCP_TABLE_OWNER_PID_ALL
-	udpTableOwnerPID      = 1 // UDP_TABLE_OWNER_PID
+	afInet                = 2  // AF_INET
+	afInet6               = 23 // AF_INET6
+	tcpTableOwnerPIDAll   = 5  // TCP_TABLE_OWNER_PID_ALL
+	udpTableOwnerPID      = 1  // UDP_TABLE_OWNER_PID
 	errInsufficientBuffer = 122
 )
 
@@ -48,16 +49,23 @@ func New() Matcher {
 }
 
 func (m *winMatcher) Refresh() error {
-	tcpBuf, err := getExtendedTable(procGetTCP, tcpTableOwnerPIDAll)
+	tcpBuf, err := getExtendedTable(procGetTCP, tcpTableOwnerPIDAll, afInet)
 	if err != nil {
 		return fmt.Errorf("tcp table: %w", err)
 	}
-	udpBuf, err := getExtendedTable(procGetUDP, udpTableOwnerPID)
+	udpBuf, err := getExtendedTable(procGetUDP, udpTableOwnerPID, afInet)
 	if err != nil {
 		return fmt.Errorf("udp table: %w", err)
 	}
 	flows := parseTCPTable(tcpBuf)
 	flows = append(flows, parseUDPTable(udpBuf)...)
+	// The IPv6 tables, which a system with IPv6 taken out does not have.
+	if buf, err := getExtendedTable(procGetTCP, tcpTableOwnerPIDAll, afInet6); err == nil {
+		flows = append(flows, parseTCP6Table(buf)...)
+	}
+	if buf, err := getExtendedTable(procGetUDP, udpTableOwnerPID, afInet6); err == nil {
+		flows = append(flows, parseUDP6Table(buf)...)
+	}
 	byKey := make(map[uint32][]int, len(flows))
 	for i := range flows {
 		k := key(flows[i].Proto, flows[i].LocalPort)
@@ -91,6 +99,8 @@ func (m *winMatcher) missGate() *refreshGate { return &m.gate }
 
 func (m *winMatcher) lookupOnce(localIP netip.Addr, localPort uint16, proto Proto) (Process, bool) {
 	m.mu.Lock()
+	// The socket bound to the address itself, or failing that one bound to
+	// every address of its family: a port is one family's.
 	idx := -1
 	fallback := -1
 	for _, candidate := range m.byKey[key(proto, localPort)] {
@@ -99,7 +109,7 @@ func (m *winMatcher) lookupOnce(localIP netip.Addr, localPort uint16, proto Prot
 			idx = candidate
 			break
 		}
-		if flow.LocalIP.IsUnspecified() {
+		if flow.LocalIP.IsUnspecified() && flow.LocalIP.Is4() == localIP.Is4() {
 			fallback = candidate
 		}
 	}
@@ -145,7 +155,7 @@ func (m *winMatcher) All() []Flow {
 
 // getExtendedTable calls GetExtended{Tcp,Udp}Table with the grow-buffer dance:
 // the first call reports the needed size, then we allocate and read.
-func getExtendedTable(proc *windows.LazyProc, tableClass uintptr) ([]byte, error) {
+func getExtendedTable(proc *windows.LazyProc, tableClass, family uintptr) ([]byte, error) {
 	if err := proc.Find(); err != nil {
 		return nil, err
 	}
@@ -161,7 +171,7 @@ func getExtendedTable(proc *windows.LazyProc, tableClass uintptr) ([]byte, error
 			uintptr(base),
 			uintptr(unsafe.Pointer(&size)),
 			0, // bOrder = FALSE
-			afInet,
+			family,
 			tableClass,
 			0,
 		)
@@ -217,6 +227,49 @@ func parseUDPTable(buf []byte) []Flow {
 			LocalIP:   netip.AddrFrom4([4]byte{r[0], r[1], r[2], r[3]}),
 			LocalPort: binary.BigEndian.Uint16(r[4:6]),
 			Process:   Process{PID: binary.LittleEndian.Uint32(r[8:12])},
+		})
+	}
+	return flows
+}
+
+// MIB_TCP6ROW_OWNER_PID: localAddr[16], localScope, localPort, remoteAddr[16],
+// remoteScope, remotePort, state, pid (56 bytes).
+func parseTCP6Table(buf []byte) []Flow {
+	if len(buf) < 4 {
+		return nil
+	}
+	n := binary.LittleEndian.Uint32(buf[:4])
+	const rowSz = 56
+	flows := make([]Flow, 0, (len(buf)-4)/rowSz)
+	for off := 4; n > 0 && off+rowSz <= len(buf); off, n = off+rowSz, n-1 {
+		r := buf[off : off+rowSz]
+		flows = append(flows, Flow{
+			Proto:      TCP,
+			LocalIP:    netip.AddrFrom16([16]byte(r[0:16])),
+			LocalPort:  binary.BigEndian.Uint16(r[20:22]),
+			RemoteIP:   netip.AddrFrom16([16]byte(r[24:40])),
+			RemotePort: binary.BigEndian.Uint16(r[44:46]),
+			Process:    Process{PID: binary.LittleEndian.Uint32(r[52:56])},
+		})
+	}
+	return flows
+}
+
+// MIB_UDP6ROW_OWNER_PID: localAddr[16], localScope, localPort, pid (28 bytes).
+func parseUDP6Table(buf []byte) []Flow {
+	if len(buf) < 4 {
+		return nil
+	}
+	n := binary.LittleEndian.Uint32(buf[:4])
+	const rowSz = 28
+	flows := make([]Flow, 0, (len(buf)-4)/rowSz)
+	for off := 4; n > 0 && off+rowSz <= len(buf); off, n = off+rowSz, n-1 {
+		r := buf[off : off+rowSz]
+		flows = append(flows, Flow{
+			Proto:     UDP,
+			LocalIP:   netip.AddrFrom16([16]byte(r[0:16])),
+			LocalPort: binary.BigEndian.Uint16(r[20:22]),
+			Process:   Process{PID: binary.LittleEndian.Uint32(r[24:28])},
 		})
 	}
 	return flows

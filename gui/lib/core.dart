@@ -6,18 +6,7 @@
 // by side the panel can start yamabiko, asking the system for those rights
 // where its configuration needs them.
 
-import 'dart:convert';
 import 'dart:io';
-
-String _powershellEncoded(String script) {
-  final bytes = <int>[];
-  for (final unit in script.codeUnits) {
-    bytes
-      ..add(unit & 0xff)
-      ..add((unit >> 8) & 0xff);
-  }
-  return base64.encode(bytes);
-}
 
 /// Where yamabiko and its configuration are, if the panel can find them.
 class CoreLauncher {
@@ -25,50 +14,67 @@ class CoreLauncher {
   final String config;
   const CoreLauncher(this.core, this.config);
 
-  String get stdoutLogPath => '$config.stdout.log';
-  String get stderrLogPath => '$config.stderr.log';
-
-  /// Recent output from a core that has not brought its control plane up yet.
-  Future<String?> startupOutput() async {
-    final parts = <String>[];
-    for (final path in [stderrLogPath, stdoutLogPath]) {
-      try {
-        final file = File(path);
-        if (!await file.exists()) continue;
-        final text = (await file.readAsString()).trim();
-        if (text.isNotEmpty) parts.add(text);
-      } on FileSystemException {
-        // The control-plane timeout below still gives a useful fallback.
-      }
-    }
-    if (parts.isEmpty) return null;
-    final joined = parts.join('\n');
-    return joined.length <= 6000
-        ? joined
-        : joined.substring(joined.length - 6000);
-  }
-
   /// Looks beside the panel's own executable for `yamabiko` (`yamabiko.exe` on
   /// Windows) and `yamabiko.toml`; `YAMABIKO_CORE` and `YAMABIKO_CONFIG` name
   /// them outright. Null when either is missing.
+  ///
+  /// On a Mac the panel is an application bundle, which is not a place to
+  /// keep what changes: yamabiko is among the bundle's helpers
+  /// (`Contents/Helpers/yamabiko`), and the configuration in the user's
+  /// `Library/Application Support/yamabiko`.
   static CoreLauncher? find({
     Map<String, String>? environment,
     String? panelExecutable,
     bool? windows,
+    bool? mac,
     bool Function(String path)? exists,
   }) {
     final env = environment ?? Platform.environment;
     final onWindows = windows ?? Platform.isWindows;
+    final onMac = mac ?? (windows == null && Platform.isMacOS);
     final there = exists ?? (String p) => File(p).existsSync();
     final sep = onWindows ? r'\' : '/';
-    final exe = panelExecutable ?? Platform.resolvedExecutable;
-    final cut = exe.lastIndexOf(sep);
-    final dir = cut < 0 ? '.' : exe.substring(0, cut);
+    final dir = _dirOf(panelExecutable ?? Platform.resolvedExecutable, sep);
     final core = env['YAMABIKO_CORE'] ??
-        '$dir$sep${onWindows ? 'yamabiko.exe' : 'yamabiko'}';
-    final config = env['YAMABIKO_CONFIG'] ?? '$dir${sep}yamabiko.toml';
+        (onMac
+            ? '${_dirOf(dir, sep)}/Helpers/yamabiko'
+            : '$dir$sep${onWindows ? 'yamabiko.exe' : 'yamabiko'}');
+    final config = env['YAMABIKO_CONFIG'] ??
+        (onMac
+            ? '${env['HOME'] ?? ''}/Library/Application Support/yamabiko/yamabiko.toml'
+            : '$dir${sep}yamabiko.toml');
     if (!there(core) || !there(config)) return null;
     return CoreLauncher(core, config);
+  }
+
+  static String _dirOf(String path, String sep) {
+    final cut = path.lastIndexOf(sep);
+    return cut < 0 ? '.' : path.substring(0, cut);
+  }
+
+  /// Where the configuration at [configPath] says yamabiko answers
+  /// (`control`): `unix:PATH`, PATH taken from the configuration's directory
+  /// where it is relative, as yamabiko takes it, or `http://ADDRESS`. Null
+  /// where it names none.
+  static String? controlIn(String toml, String configPath, {bool? windows}) {
+    final onWindows = windows ?? Platform.isWindows;
+    for (final raw in toml.split('\n')) {
+      final line = raw.trim();
+      if (line.startsWith('[')) break; // the key is a top-level one
+      final m = RegExp(r'''^control\s*=\s*["']([^"']*)["']''').firstMatch(line);
+      if (m == null) continue;
+      final addr = m.group(1)!.trim();
+      if (addr.isEmpty) return null;
+      if (!addr.startsWith('unix:')) return 'http://$addr';
+      final path = addr.substring(5);
+      final absolute = onWindows
+          ? RegExp(r'^([A-Za-z]:)?[\\/]').hasMatch(path)
+          : path.startsWith('/');
+      if (absolute) return addr;
+      final sep = onWindows ? r'\' : '/';
+      return 'unix:${_dirOf(configPath, sep)}$sep$path';
+    }
+    return null;
   }
 
   /// Whether a configuration makes yamabiko create a network adapter, which is
@@ -85,26 +91,31 @@ class CoreLauncher {
     return true;
   }
 
+  /// What a shell is told, to start yamabiko and leave it running with none
+  /// of its output held.
+  String shellLine() {
+    String sh(String s) => "'${s.replaceAll("'", "'\\''")}'";
+    return '${sh(core)} -config ${sh(config)} > /dev/null 2>&1 &';
+  }
+
   /// The command that starts yamabiko: directly, or through the system's
   /// prompt for administrator rights.
   (String executable, List<String> arguments) command(
-      {required bool windows, required bool withRights}) {
+      {required bool windows, required bool withRights, bool mac = false}) {
     if (!withRights) return (core, ['-config', config]);
+    if (mac) {
+      // The system's own prompt for an administrator's password, which
+      // osascript shows for a shell command. The command leaves yamabiko
+      // running behind it, with nothing of its output held: osascript ends
+      // when the prompt is answered, and says so if it was refused.
+      final quoted = shellLine().replaceAll(r'\', r'\\').replaceAll('"', r'\"');
+      return (
+        'osascript',
+        ['-e', 'do shell script "$quoted" with administrator privileges']
+      );
+    }
     if (!windows) return ('pkexec', [core, '-config', config]);
     String q(String s) => "'${s.replaceAll("'", "''")}'";
-    // RunAs uses ShellExecute and cannot itself redirect stdout/stderr. Start
-    // an elevated PowerShell, then have that process start the core with both
-    // streams redirected. The encoded body avoids another layer of quoting.
-    final elevatedBody = 'try { \$p = Start-Process -FilePath ${q(core)} '
-        '-ArgumentList ${q('-config')},${q('"$config"')} '
-        '-RedirectStandardOutput ${q(stdoutLogPath)} '
-        '-RedirectStandardError ${q(stderrLogPath)} '
-        '-WindowStyle Hidden -Wait -PassThru -ErrorAction Stop; '
-        'exit \$p.ExitCode } catch { '
-        '[Console]::Error.WriteLine(\$_.Exception.Message); '
-        'try { [IO.File]::WriteAllText(${q(stderrLogPath)}, \$_.Exception.Message) } catch {}; '
-        'exit 1 }';
-    final encodedBody = _powershellEncoded(elevatedBody);
     return (
       'powershell.exe',
       [
@@ -113,42 +124,58 @@ class CoreLauncher {
         '-WindowStyle',
         'Hidden',
         '-Command',
-        'try { Start-Process -FilePath powershell.exe '
-            '-ArgumentList ${q('-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand $encodedBody')} '
-            '-Verb RunAs -WindowStyle Hidden -ErrorAction Stop; exit 0 } '
-            'catch { [Console]::Error.WriteLine(\$_.Exception.Message); exit 1 }',
+        // Start-Process joins its arguments with spaces and quotes none of them,
+        // so a path with a space in it carries its own double quotes.
+        'Start-Process -FilePath ${q(core)} -ArgumentList ${q('-config')},${q('"$config"')} '
+            '-Verb RunAs -WindowStyle Hidden',
       ]
     );
   }
 
-  /// Starts yamabiko and returns at once; whether it came up shows in the
-  /// panel's next poll. Throws if the command could not be run at all.
+  /// Starts yamabiko: at once where it needs no rights, and where it does,
+  /// once the system's prompt for them has been answered. Whether yamabiko
+  /// came up shows in the panel's next poll. Throws if the command could not
+  /// be run, or if the rights were not given.
   Future<void> start() async {
     final withRights = needsRights(await File(config).readAsString());
-    final (exe, args) =
-        command(windows: Platform.isWindows, withRights: withRights);
-    if (Platform.isWindows && withRights) {
-      // Start-Process launches the elevated core separately and returns, so
-      // waiting for PowerShell here does not wait for the tunnel to stop. It
-      // does let the GUI show an actual UAC/launch error instead of a vague
-      // connection-refused message after a hidden failure.
-      final result = await Process.run(exe, args);
-      if (result.exitCode != 0) {
-        final detail = [result.stderr, result.stdout]
-            .map((s) => s.toString().trim())
-            .where((s) => s.isNotEmpty)
-            .join('\n');
-        throw ProcessException(
-          exe,
-          args,
-          detail.isEmpty
-              ? 'the elevated launcher exited with code ${result.exitCode}'
-              : detail,
-          result.exitCode,
-        );
-      }
+    final (exe, args) = command(
+        windows: Platform.isWindows,
+        mac: Platform.isMacOS,
+        withRights: withRights);
+    if ((Platform.isWindows || Platform.isMacOS) && withRights) {
+      await askThrough(exe, args);
       return;
     }
     await Process.start(exe, args, mode: ProcessStartMode.detached);
   }
+
+  /// Runs the program that asks the system for rights (PowerShell on
+  /// Windows, osascript on a Mac) and waits for it to end, which it does when
+  /// the prompt has been answered: yamabiko is then started by the system and
+  /// outlives both.
+  ///
+  /// It is not started detached, as yamabiko itself is. PowerShell is a
+  /// console program and a detached process has no console: started so it
+  /// runs nothing and ends at once with a status of 0 (Windows 11, Windows
+  /// PowerShell 5.1). Started attached it is given no window to show, and its
+  /// status says whether the rights were given.
+  static Future<void> askThrough(String exe, List<String> args) async {
+    final r = await Process.run(exe, args);
+    if (r.exitCode == 0) return;
+    final said = '${r.stderr}'
+        .split('\n')
+        .map((l) => l.trim())
+        .firstWhere((l) => l.isNotEmpty, orElse: () => 'status ${r.exitCode}');
+    throw StartFailed(
+        'administrator rights were not given, or yamabiko could not be '
+        'started: $said');
+  }
+}
+
+/// Why yamabiko was not started, in words for the person at the panel.
+class StartFailed implements Exception {
+  final String why;
+  const StartFailed(this.why);
+  @override
+  String toString() => why;
 }

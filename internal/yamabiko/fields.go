@@ -9,45 +9,77 @@ import (
 	"strings"
 
 	"github.com/AFK-in-RL/tsubasa/conf"
+	"github.com/AFK-in-RL/yamabiko/internal/countries"
+	"github.com/AFK-in-RL/yamabiko/internal/subscribe"
 )
+
+// fieldDefaults is what the program takes for the keys a config may leave
+// out and a form shows a value for.
+type fieldDefaults struct {
+	DNS           []string `json:"dns"`
+	NamesDomestic []string `json:"names_domestic"`
+	NamesProbe    []string `json:"names_probe"`
+	NamesSubnet   string   `json:"names_subnet"`
+	NamesStale    string   `json:"names_serve_stale"`
+	RouteRefresh  string   `json:"route_refresh"`
+	// Countries is every code route.domestic takes, for a form's choice.
+	Countries []string `json:"countries"`
+}
 
 // cfgFields is the structured, GUI-friendly view of a yamabiko config. The
 // control plane serves it as JSON (GET /config/fields) so the GUI can render a
 // per-feature form, and accepts it back (POST /config/fields) to compose the
-// TOML. The password is deliberately NOT a field — it is preserved from the
-// existing file on write, so it never round-trips through the UI.
+// TOML. The password is never sent out (HasPassword says whether there is one);
+// one sent in sets it, and none keeps the file's.
 type cfgFields struct {
-	Exits       []string `json:"exits"`
-	Nodes       []string `json:"nodes"` // structured per-node URIs (tsubasa://…)
-	Active      string   `json:"active"`
-	TunAddr     string   `json:"tun_addr"`
-	Tun         string   `json:"tun"`
-	TunMTU      int      `json:"tun_mtu"`
-	MTU         int      `json:"mtu"`
-	Transport   string   `json:"transport"`
-	TCPSNI      string   `json:"tcp_sni"`
-	TCPInsecure bool     `json:"tcp_insecure"`
-	SocksListen string   `json:"socks_listen"`
-	Window      string   `json:"window"`
-	Policy      string   `json:"policy"`
-	Calibrate   bool     `json:"calibrate"`
-	PMTU        bool     `json:"pmtu"`
-	Keepalive   string   `json:"keepalive"`
-	Report      string   `json:"report"`
-	Autotune    string   `json:"autotune"`
-	Verbose     bool     `json:"verbose"`
-	FECEnabled  bool     `json:"fec_enabled"`
-	FECGen      int      `json:"fec_gen"`
-	FECMin      int      `json:"fec_min"`
-	FECTarget   float64  `json:"fec_target"` // 0: unset, the relay default applies
-	FECHARQ     bool     `json:"fec_harq"`
-	CCEnabled   bool     `json:"cc_enabled"`
-	CCCompete   bool     `json:"cc_compete"`
-	ObfsEnabled bool     `json:"obfs_enabled"`
-	ObfsPrefix  string   `json:"obfs_prefix"`
-	ChinaDirect bool     `json:"china_direct"`
-	Direct      []string `json:"direct"`
-	RouteRules  []string `json:"route_rules"`
+	Exits []string `json:"exits"`
+	Nodes []string `json:"nodes"` // structured per-node URIs (tsubasa://…)
+	// NodeSpecs is Nodes with each link taken apart, for a form that edits a
+	// node as fields and reads no links. Sent back, it is what the nodes are
+	// (see nodeLinks), and the links in Nodes are then ones to add: links
+	// pasted in whole. Absent in what is sent back, Nodes is the list, as for
+	// a form that knows nothing of this.
+	NodeSpecs *[]subscribe.Node `json:"node_specs,omitempty"`
+	// HasPassword says the file has a password. Password is never sent out;
+	// one sent in takes the file's place, and none leaves the file's.
+	HasPassword bool   `json:"has_password,omitempty"`
+	Password    string `json:"password,omitempty"`
+	// Defaults is what holds where a key is absent, for a form to say so in
+	// the program's own figures; it is not read back.
+	Defaults    *fieldDefaults `json:"defaults,omitempty"`
+	Active      string         `json:"active"`
+	TunAddr     string         `json:"tun_addr"`
+	Tun         string         `json:"tun"`
+	TunMTU      int            `json:"tun_mtu"`
+	MTU         int            `json:"mtu"`
+	MaxRate     string         `json:"max_rate"`    // the uplink's speed, as 30M: what the streams yamabiko sends keep under
+	ConnWindow  string         `json:"conn_window"` // as 32M: how far downloads run ahead of what is read, all together
+	Transport   string         `json:"transport"`
+	TCPSNI      string         `json:"tcp_sni"`
+	TCPInsecure bool           `json:"tcp_insecure"`
+	SocksListen string         `json:"socks_listen"`
+	Window      string         `json:"window"`
+	Policy      string         `json:"policy"`
+	Calibrate   bool           `json:"calibrate"`
+	PMTU        bool           `json:"pmtu"`
+	Keepalive   string         `json:"keepalive"`
+	Hop         string         `json:"hop"`
+	Report      string         `json:"report"`
+	Autotune    string         `json:"autotune"`
+	Verbose     bool           `json:"verbose"`
+	FECEnabled  bool           `json:"fec_enabled"`
+	FECGen      int            `json:"fec_gen"`
+	FECMin      int            `json:"fec_min"`
+	FECTarget   float64        `json:"fec_target"` // 0: unset, the relay default applies
+	FECHARQ     bool           `json:"fec_harq"`
+	CCEnabled   bool           `json:"cc_enabled"`
+	ObfsEnabled bool           `json:"obfs_enabled"`
+	ObfsPrefix  string         `json:"obfs_prefix"`
+	Look        string         `json:"look"`      // "none", "quic" or "tls"
+	LookName    string         `json:"look_name"` // the server name the look asks for
+	Domestic    string         `json:"domestic"`  // route.domestic: a country's code, or "none"
+	Direct      []string       `json:"direct"`
+	RouteRules  []string       `json:"route_rules"`
 	// RouteIPv6 is "block" (refuse IPv6 while the tunnel is up; the default) or
 	// "direct". DNS lists the resolvers handed to the TUN adapter: absent means
 	// the defaults, and an empty list leaves the system's DNS alone, so the two
@@ -57,10 +89,15 @@ type cfgFields struct {
 	// RouteSplit is route.split, read where the adapter is the system's;
 	// absent stays absent.
 	RouteSplit string `json:"route_split,omitempty"`
-	Control    string `json:"control"`
-	Metrics    string `json:"metrics"`
-	Reorder    bool   `json:"reorder"`
-	Paths      int    `json:"paths"`
+	// RouteRefresh is route.refresh, how old the copy of a list at an address
+	// may grow; absent stays absent.
+	RouteRefresh string `json:"route_refresh,omitempty"`
+	Control      string `json:"control"`
+	Metrics      string `json:"metrics"`
+	Reorder      bool   `json:"reorder"`
+	ReorderHold  string `json:"reorder_hold"`  // as 40ms: how long a missing datagram is waited for
+	ReorderDepth int    `json:"reorder_depth"` // how many datagrams ahead of a missing one are held
+	Paths        int    `json:"paths"`
 	// Per-app routing (model B). AppsEnabled turns the per-flow router on;
 	// AppsSmartDNS is the overseas resolver smart-bucket DNS is steered to. The
 	// three buckets hold exe names: direct = bypass tunnel; smart = overseas DNS
@@ -70,9 +107,6 @@ type cfgFields struct {
 	AppsDirect   []string `json:"apps_direct"`
 	AppsSmart    []string `json:"apps_smart"`
 	AppsProxy    []string `json:"apps_proxy"`
-	// The subscription the nodes were last fetched from: its address, when
-	// (RFC 3339, UTC), and the nodes it gave then. Those are what the next
-	// update replaces; nodes added by hand are not among them and stay.
 	// The names desk ([names]). Absent fields leave the key out of the file,
 	// so that its default holds; a client that does not know them does not
 	// turn the desk off by leaving them out.
@@ -95,9 +129,12 @@ type cfgFields struct {
 	// [gateway]: absent stays absent.
 	GatewayEnabled *bool    `json:"gateway_enabled,omitempty"`
 	GatewayLAN     []string `json:"gateway_lan,omitempty"`
-	SubURL         string   `json:"sub_url"`
-	SubUpdated     string   `json:"sub_updated"`
-	SubNodes       []string `json:"sub_nodes"`
+	// The subscription the nodes were last fetched from: its address, when
+	// (RFC 3339, UTC), and the nodes it gave then. Those are what the next
+	// update replaces; nodes added by hand are not among them and stay.
+	SubURL     string   `json:"sub_url"`
+	SubUpdated string   `json:"sub_updated"`
+	SubNodes   []string `json:"sub_nodes"`
 }
 
 // fieldsFromDoc reads a parsed config into the structured field set.
@@ -114,14 +151,31 @@ func fieldsFromDoc(d *conf.Doc) cfgFields {
 			}
 		}
 	}
+	home, err := domesticOf(d)
+	if err != nil {
+		home = strings.TrimSpace(d.Str("route.domestic", "")) // as written, for the form to show and the save to refuse
+	}
 	return cfgFields{
-		Exits:          exits,
-		Nodes:          d.Strs("nodes"),
+		Exits:       exits,
+		Nodes:       d.Strs("nodes"),
+		NodeSpecs:   nodeSpecs(d.Strs("nodes")),
+		HasPassword: d.Str("password", "") != "",
+		Defaults: &fieldDefaults{
+			DNS:           append([]string{}, defaultDNS...),
+			NamesDomestic: domesticResolversShown(home),
+			NamesProbe:    append([]string{}, defaultProbeDNS...),
+			NamesSubnet:   probeSubnetOf(home),
+			NamesStale:    defaultServeStale.String(),
+			RouteRefresh:  listsEvery.String(),
+			Countries:     countries.Codes(),
+		},
 		Active:         d.Str("active", ""),
 		TunAddr:        d.Str("tun-addr", ""),
 		Tun:            d.Str("tun", "yamabiko0"),
-		TunMTU:         d.Int("tun-mtu", 1380),
+		TunMTU:         tunMTU(d),
 		MTU:            d.Int("mtu", 1452),
+		MaxRate:        d.Str("max-rate", ""),
+		ConnWindow:     d.Str("conn-window", ""),
 		Transport:      d.Str("transport", "udp"),
 		TCPSNI:         d.Str("tcp-sni", ""),
 		TCPInsecure:    d.Bool("tcp-insecure", false),
@@ -131,27 +185,32 @@ func fieldsFromDoc(d *conf.Doc) cfgFields {
 		Calibrate:      d.Bool("calibrate", true),
 		PMTU:           d.Bool("pmtu", true),
 		Keepalive:      d.Str("keepalive", "15s"),
+		Hop:            d.Str("hop", ""),
 		Report:         d.Str("report", ""),
 		Autotune:       d.Str("autotune", ""),
 		Verbose:        d.Bool("verbose", false),
 		FECEnabled:     d.Bool("fec.enabled", false),
 		FECGen:         d.Int("fec.gen", 16),
-		FECMin:         d.Int("fec.min", 1),
+		FECMin:         d.Int("fec.min", 0),
 		FECTarget:      d.Float("fec.target", 0),
 		FECHARQ:        d.Bool("fec.harq", true),
 		CCEnabled:      d.Bool("cc.enabled", false),
-		CCCompete:      d.Bool("cc.compete", false),
 		ObfsEnabled:    d.Bool("obfs.enabled", false),
 		ObfsPrefix:     d.Str("obfs.prefix", "none"),
-		ChinaDirect:    d.Bool("route.china-direct", true),
+		Look:           lookField(d),
+		LookName:       strings.TrimSpace(d.Str("look-name", "")),
+		Domestic:       home,
 		Direct:         d.Strs("route.direct"),
 		RouteRules:     d.Strs("route.rules"),
 		RouteIPv6:      d.Str("route.ipv6", routeIPv6Block),
 		RouteSplit:     d.Str("route.split", ""),
+		RouteRefresh:   d.Str("route.refresh", ""),
 		DNS:            dnsField(d),
 		Control:        d.Str("control", ""),
 		Metrics:        d.Str("metrics", ""),
 		Reorder:        d.Bool("reorder", true),
+		ReorderHold:    d.Str("reorder-hold", ""),
+		ReorderDepth:   d.Int("reorder-depth", 0),
 		Paths:          d.Int("paths", 1),
 		AppsEnabled:    d.Bool("apps.enabled", false),
 		AppsSmartDNS:   d.Str("apps.smart-dns", "1.1.1.1"),
@@ -177,6 +236,60 @@ func fieldsFromDoc(d *conf.Doc) cfgFields {
 		SocksKeys:      socksKeys(d),
 		Lanes:          lanesField(d),
 	}
+}
+
+// nodeSpecs is each of links taken apart; nil when one of them cannot be
+// read, and the form then has the links themselves to show.
+func nodeSpecs(links []string) *[]subscribe.Node {
+	specs := make([]subscribe.Node, 0, len(links))
+	for _, l := range links {
+		if strings.TrimSpace(l) == "" {
+			continue
+		}
+		n, err := subscribe.ParseURI(l)
+		if err != nil {
+			return nil
+		}
+		specs = append(specs, n)
+	}
+	return &specs
+}
+
+// nodeLinks is the nodes a form sent back as fields, as links. A node whose
+// fields are those of a link the file has keeps that link as it is written:
+// the subscription knows its own nodes by their links, and one written anew
+// in other words would stay behind at the next update as if added by hand. A
+// node that was changed, or is new, is written from its fields. added are
+// links given whole, put after them; one the list already has is not put
+// twice.
+func nodeLinks(specs []subscribe.Node, existing, added []string) []string {
+	written := make(map[subscribe.Node]string, len(existing))
+	for _, l := range existing {
+		if n, err := subscribe.ParseURI(l); err == nil {
+			if _, ok := written[n]; !ok {
+				written[n] = l
+			}
+		}
+	}
+	out := make([]string, 0, len(specs)+len(added))
+	have := make(map[string]bool, len(specs)+len(added))
+	put := func(l string) {
+		if l = strings.TrimSpace(l); l != "" && !have[l] {
+			have[l] = true
+			out = append(out, l)
+		}
+	}
+	for _, n := range specs {
+		if l, ok := written[n]; ok {
+			put(l)
+		} else {
+			put(n.URI())
+		}
+	}
+	for _, l := range added {
+		put(l)
+	}
+	return out
 }
 
 // lanesField is [lanes] for the form; a table that cannot be read is left
@@ -245,6 +358,12 @@ func composeTOML(f cfgFields, password string) string {
 	fmt.Fprintf(&b, "tun      = %s\n", q(f.Tun))
 	fmt.Fprintf(&b, "tun-mtu  = %d\n", f.TunMTU)
 	fmt.Fprintf(&b, "mtu      = %d\n", f.MTU)
+	if r := strings.TrimSpace(f.MaxRate); r != "" {
+		fmt.Fprintf(&b, "max-rate = %s\n", q(r))
+	}
+	if w := strings.TrimSpace(f.ConnWindow); w != "" {
+		fmt.Fprintf(&b, "conn-window = %s\n", q(w))
+	}
 	tp := strings.TrimSpace(f.Transport)
 	if tp == "" {
 		tp = "udp"
@@ -255,6 +374,12 @@ func composeTOML(f cfgFields, password string) string {
 	}
 	if f.TCPInsecure {
 		fmt.Fprintf(&b, "tcp-insecure = true\n")
+	}
+	if look := strings.ToLower(strings.TrimSpace(f.Look)); look != "" && look != "none" {
+		fmt.Fprintf(&b, "look = %s\n", q(look))
+	}
+	if name := strings.TrimSpace(f.LookName); name != "" { // kept though the look is off, as a form keeps what was typed
+		fmt.Fprintf(&b, "look-name = %s\n", q(name))
 	}
 	if f.SocksListen != "" {
 		fmt.Fprintf(&b, "socks-listen = %s\n", q(f.SocksListen))
@@ -267,11 +392,20 @@ func composeTOML(f cfgFields, password string) string {
 	fmt.Fprintf(&b, "calibrate = %v\n", f.Calibrate)
 	fmt.Fprintf(&b, "pmtu      = %v\n", f.PMTU)
 	fmt.Fprintf(&b, "reorder   = %v\n", f.Reorder)
+	if h := strings.TrimSpace(f.ReorderHold); h != "" {
+		fmt.Fprintf(&b, "reorder-hold = %s\n", q(h))
+	}
+	if f.ReorderDepth > 0 {
+		fmt.Fprintf(&b, "reorder-depth = %d\n", f.ReorderDepth)
+	}
 	if f.Paths > 1 {
 		fmt.Fprintf(&b, "paths     = %d\n", f.Paths)
 	}
 	if f.Keepalive != "" {
 		fmt.Fprintf(&b, "keepalive = %s\n", q(f.Keepalive))
+	}
+	if f.Hop != "" {
+		fmt.Fprintf(&b, "hop       = %s\n", q(f.Hop))
 	}
 	if f.Report != "" {
 		fmt.Fprintf(&b, "report   = %s\n", q(f.Report))
@@ -293,9 +427,12 @@ func composeTOML(f cfgFields, password string) string {
 		fmt.Fprintf(&b, "target = %v\n", f.FECTarget)
 	}
 	fmt.Fprintf(&b, "harq = %v\n", f.FECHARQ) // on unless turned off, so an off must be written out
-	fmt.Fprintf(&b, "\n[cc]\nenabled = %v\ncompete = %v\n", f.CCEnabled, f.CCCompete)
+	fmt.Fprintf(&b, "\n[cc]\nenabled = %v\n", f.CCEnabled)
 	fmt.Fprintf(&b, "\n[obfs]\nenabled = %v\nprefix = %s\n", f.ObfsEnabled, q(f.ObfsPrefix))
-	fmt.Fprintf(&b, "\n[route]\nchina-direct = %v\n", f.ChinaDirect)
+	fmt.Fprintf(&b, "\n[route]\n")
+	if home := strings.ToLower(strings.TrimSpace(f.Domestic)); home != "" { // left out, it is the default
+		fmt.Fprintf(&b, "domestic = %s\n", q(home))
+	}
 	if len(f.Direct) > 0 {
 		fmt.Fprintf(&b, "direct = %s\n", arr(f.Direct))
 	}
@@ -304,6 +441,9 @@ func composeTOML(f cfgFields, password string) string {
 	}
 	if v := strings.TrimSpace(f.RouteIPv6); v != "" {
 		fmt.Fprintf(&b, "ipv6 = %s\n", q(v))
+	}
+	if v := strings.TrimSpace(f.RouteRefresh); v != "" {
+		fmt.Fprintf(&b, "refresh = %s\n", q(v))
 	}
 	if v := strings.TrimSpace(f.RouteSplit); v != "" {
 		fmt.Fprintf(&b, "split = %s\n", q(v))
@@ -390,4 +530,12 @@ func composeTOML(f cfgFields, password string) string {
 		fmt.Fprintf(&b, "nodes = %s\n", arr(f.SubNodes))
 	}
 	return b.String()
+}
+
+// lookField is the config's look as the form shows it: "quic", or "none".
+func lookField(d *conf.Doc) string {
+	if l := configLook(d); l != "" {
+		return l
+	}
+	return "none"
 }

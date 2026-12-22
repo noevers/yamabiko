@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:yamabiko_gui/namespage.dart';
 import 'package:yamabiko_gui/theme.dart';
@@ -48,7 +48,7 @@ NamesReport report({bool enabled = true}) => NamesReport.fromJson({
           'verdict': 'foreign',
           'by': 'probe',
           'asked': 'tunnel',
-          'note': 'its site is served from China, this name is not',
+          'note': 'its site is served domestically, this name is not',
           'addrs': ['203.0.113.9'],
           'count': 1
         },
@@ -124,11 +124,11 @@ void main() {
     expect(verdictWords('domestic'), ('Direct', false));
     expect(verdictWords('foreign'), ('Tunnel', true));
     expect(verdictWords(''), ('As its address', null));
-    expect(reason('domestic', 'probe'), 'served from China, by a probe');
+    expect(reason('domestic', 'probe'), 'served domestically, by a probe');
     expect(reason('direct', 'suffix,example.com,direct'),
         'rule suffix,example.com,direct');
     expect(reason('domestic', 'site'),
-        'served from China, as the rest of its site');
+        'served domestically, as the rest of its site');
     expect(reason('foreign', 'site'),
         'served from abroad, as the rest of its site');
   });
@@ -161,11 +161,11 @@ void main() {
         findsOneWidget);
     expect(
         find.text(
-            'served from abroad, by a probe · its site is served from China, '
+            'served from abroad, by a probe · its site is served domestically, '
             'this name is not · 203.0.113.9'),
         findsOneWidget);
     expect(find.text('www.bilibili.com'), findsOneWidget);
-    expect(find.text('served from China, by a probe · 175.4.62.127'),
+    expect(find.text('served domestically, by a probe · 175.4.62.127'),
         findsOneWidget);
     expect(
         find.text(

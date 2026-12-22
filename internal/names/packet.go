@@ -7,7 +7,7 @@ import (
 	"net/netip"
 )
 
-// datagram is an IPv4 UDP packet taken apart.
+// datagram is a UDP packet taken apart.
 type datagram struct {
 	Src, Dst netip.AddrPort
 	Payload  []byte // a view into the packet it was read from
@@ -34,6 +34,52 @@ func parseUDP4(pkt []byte) (d datagram, ok bool) {
 		Dst:     netip.AddrPortFrom(netip.AddrFrom4([4]byte(pkt[16:20])), binary.BigEndian.Uint16(udp[2:])),
 		Payload: udp[8:],
 	}, true
+}
+
+// parseUDP reads a UDP packet of either family as it comes off the adapter.
+// An IPv6 one with anything between its header and the UDP one is not read.
+func parseUDP(pkt []byte) (d datagram, ok bool) {
+	if len(pkt) < 48 || pkt[0]>>4 != 6 {
+		return parseUDP4(pkt)
+	}
+	udp := pkt[40:]
+	if pkt[6] != 17 || int(binary.BigEndian.Uint16(pkt[4:]))+40 != len(pkt) || int(binary.BigEndian.Uint16(udp[4:])) != len(udp) {
+		return d, false
+	}
+	return datagram{
+		Src:     netip.AddrPortFrom(netip.AddrFrom16([16]byte(pkt[8:24])), binary.BigEndian.Uint16(udp)),
+		Dst:     netip.AddrPortFrom(netip.AddrFrom16([16]byte(pkt[24:40])), binary.BigEndian.Uint16(udp[2:])),
+		Payload: udp[8:],
+	}, true
+}
+
+// buildUDP is buildUDP4 for either family: that of src and dst, which is one.
+func buildUDP(src, dst netip.AddrPort, payload []byte) (pkt []byte, ok bool) {
+	if src.Addr().Is4() || dst.Addr().Is4() {
+		return buildUDP4(src, dst, payload)
+	}
+	n := 8 + len(payload)
+	if n > 65535 || !src.Addr().Is6() || !dst.Addr().Is6() {
+		return nil, false
+	}
+	pkt = make([]byte, 40+n)
+	pkt[0] = 0x60
+	binary.BigEndian.PutUint16(pkt[4:], uint16(n))
+	pkt[6], pkt[7] = 17, 64 // UDP, hop limit
+	s, d := src.Addr().As16(), dst.Addr().As16()
+	copy(pkt[8:], s[:])
+	copy(pkt[24:], d[:])
+	udp := pkt[40:]
+	binary.BigEndian.PutUint16(udp, src.Port())
+	binary.BigEndian.PutUint16(udp[2:], dst.Port())
+	binary.BigEndian.PutUint16(udp[4:], uint16(n))
+	copy(udp[8:], payload)
+	c := fold(sum16(udp, sum16(pkt[8:40], 17+uint32(n))))
+	if c == 0 {
+		c = 0xffff
+	}
+	binary.BigEndian.PutUint16(udp[6:], c)
+	return pkt, true
 }
 
 func sum16(b []byte, s uint32) uint32 {

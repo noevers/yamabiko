@@ -3,12 +3,13 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:yamabiko_gui/l10n.dart';
 import 'package:yamabiko_gui/main.dart';
+import 'package:yamabiko_gui/settingspage.dart';
 import 'package:yamabiko_gui/rail.dart';
 import 'package:yamabiko_gui/theme.dart';
 
@@ -252,6 +253,29 @@ g(tr(r'raw'));
 
     Finder pill(String text) =>
         find.descendant(of: find.byType(CorePill), matching: find.text(text));
+    // The settings have a section for each kind of thing: each is opened, in
+    // both ways it uses the tunnel, so that its words are laid out too.
+    Future<void> everySection(WidgetTester tester) async {
+      for (final section in SettingsSection.values) {
+        await tester.tap(find.byKey(ValueKey('to:${section.name}')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        if (section == SettingsSection.mode) {
+          final modes = find.byKey(const ValueKey('set:mode'));
+          expect(modes, findsOneWidget);
+          for (final segment in [1, 0]) {
+            await tester.tap(find
+                .descendant(of: modes, matching: find.byType(Text))
+                .at(segment));
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 50));
+          }
+        }
+      }
+      await tester.tap(find.byKey(const ValueKey('to:servers')));
+      await tester.pump();
+    }
+
     void inEnglish() {
       expect(find.text('Service status'), findsOneWidget);
       expect(find.widgetWithText(TopTab, 'Settings'), findsOneWidget);
@@ -290,13 +314,14 @@ g(tr(r'raw'));
       (3, 'プログラムを特定できる接続はありません'),
       (4, 'ログを検索'),
       (5, 'キーを作成'),
-      (6, '出口とルーティング'),
+      (6, 'パスワードを共有する出口'),
       (0, '運行状況'),
     ]) {
       await tester.tap(find.byType(TopTab).at(tab));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 50));
       expect(find.text(text), findsOneWidget, reason: 'tab $tab');
+      if (tab == 6) await everySection(tester);
     }
 
     // Every page in Chinese too.
@@ -311,13 +336,14 @@ g(tr(r'raw'));
       (3, '没有能确定所属程序的连接'),
       (4, '在日志中查找'),
       (5, '生成密钥'),
-      (6, '出口与路由'),
+      (6, '共用一个密码的出口'),
       (0, '运行状况'),
     ]) {
       await tester.tap(find.byType(TopTab).at(tab));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 50));
       expect(find.text(text), findsOneWidget, reason: 'tab $tab');
+      if (tab == 6) await everySection(tester);
     }
 
     lang.value = Lang.en;

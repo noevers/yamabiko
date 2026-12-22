@@ -17,7 +17,7 @@ import (
 // rules through the tunnel by that node:
 //
 //	[lanes]
-//	work = "osaka"
+//	work = "backup"
 //
 //	[route]
 //	rules = ["suffix,example.org,work", "cidr,203.0.113.0/24,work"]
@@ -105,7 +105,7 @@ func setLaneInConfig(cfgPath, lane, node string) error {
 	if err != nil {
 		return fmt.Errorf("composed config invalid: %w", err)
 	}
-	return conf.WriteFileAtomic(cfgPath, []byte(toml), 0o600)
+	return writeFileAtomic(cfgPath, []byte(toml), 0o600)
 }
 
 // laneNet is an address rule that names a lane.
@@ -127,9 +127,10 @@ func splitLaneRules(addrRules []string, lanes map[string]string) (nets []laneNet
 				default:
 					return nil, nil, fmt.Errorf("route rule %q has invalid type %q", line, strings.TrimSpace(parts[0]))
 				}
+				// Of either family: an IPv6 one is met where IPv6 is carried.
 				pfx, perr := netip.ParsePrefix(strings.TrimSpace(parts[1]))
-				if perr != nil || !pfx.Addr().Is4() {
-					return nil, nil, fmt.Errorf("route rule %q has invalid IPv4 CIDR %q", line, strings.TrimSpace(parts[1]))
+				if perr != nil {
+					return nil, nil, fmt.Errorf("route rule %q has invalid CIDR %q", line, strings.TrimSpace(parts[1]))
 				}
 				nets = append(nets, laneNet{pfx.Masked(), lane})
 				continue
@@ -143,18 +144,14 @@ func splitLaneRules(addrRules []string, lanes map[string]string) (nets []laneNet
 	return nets, rest, nil
 }
 
-// laneOfNets is the lane the address rules give addr, "" for none.
-func laneOfNets(nets []laneNet, addr netip.Addr) string {
-	for _, n := range nets {
-		if n.net.Contains(addr) {
-			return n.lane
-		}
-	}
-	return ""
-}
+// blockedLane is where a network a list blocks goes: a lane no config can
+// name, which is therefore never open, and whose connections are refused as a
+// closed lane's are.
+const blockedLane = "block"
 
 // laneRouting is which lane a packet, or a destination, goes by: the lane of
-// its name where the names desk knows one, or else of an address rule.
+// its name where the names desk knows one, or else of the narrowest network
+// that holds its address, in an address rule or in a list.
 type laneRouting struct {
 	desk *names.Desk // nil: names are not read (names.enabled = false)
 	nets []laneNet
@@ -166,10 +163,10 @@ func (r *laneRouting) ofPacket(pkt []byte) string {
 			return lane
 		}
 	}
-	if len(r.nets) == 0 || len(pkt) < 20 || pkt[0]>>4 != 4 {
-		return ""
+	if dst, ok := names.Destination(pkt); ok {
+		return r.ofNet(dst)
 	}
-	return laneOfNets(r.nets, netip.AddrFrom4([4]byte(pkt[16:20])))
+	return ""
 }
 
 func (r *laneRouting) ofAddr(addr netip.Addr) string {
@@ -178,7 +175,32 @@ func (r *laneRouting) ofAddr(addr netip.Addr) string {
 			return lane
 		}
 	}
-	return laneOfNets(r.nets, addr)
+	return r.ofNet(addr)
+}
+
+// ofNet is the lane of the narrowest network that holds addr. A rule written
+// out stands over a list's network of the same width.
+func (r *laneRouting) ofNet(addr netip.Addr) string {
+	lane, bits := "", -1
+	for _, n := range r.nets {
+		if n.net.Contains(addr) {
+			lane, bits = n.lane, n.net.Bits()
+			break
+		}
+	}
+	if r.desk == nil {
+		return lane
+	}
+	rule, width := r.desk.Net(addr)
+	switch {
+	case rule == nil || width <= bits:
+		return lane
+	case rule.Verdict == names.Block:
+		return blockedLane
+	case rule.Verdict == names.Proxy:
+		return rule.Lane
+	}
+	return "" // direct, and here all the same: its route was not made
 }
 
 // laneRoutingOf reads a config's lanes and the address rules that name them.

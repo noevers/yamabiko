@@ -70,10 +70,12 @@ func (d *flowDevice) Close() error                 { return nil }
 // StartTunnel runs the tunnel a configuration describes (yamabiko's own TOML
 // for the adapter mode: tun-addr and no socks-listen) over flow, and returns
 // once the tunnel is up, with what the system's adapter is to be given, as
-// JSON: {"address", "prefix", "mtu", "dns": [...], "outside": [...], "ipv6"}.
+// JSON: {"address", "prefix", "mtu", "dns": [...], "outside": [...], "ipv6"},
+// and "address6" and "prefix6" where the config has IPv6 carried.
 // outside lists the IPv4 networks to keep outside the adapter. stateDir is a
 // directory of the application's own where what the names desk's probes found
-// is kept between runs; empty keeps nothing.
+// and the copies of the lists named by address are kept between runs; empty
+// keeps nothing, and fetches no list.
 //
 // It returns an error, and leaves nothing running, if the configuration is
 // wrong, if a tunnel is running already, or if the tunnel has not come up

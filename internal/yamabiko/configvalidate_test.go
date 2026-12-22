@@ -4,11 +4,13 @@ package yamabiko
 
 import (
 	"net/http"
+	"net/netip"
 	"os"
 	"strings"
 	"testing"
 
 	"github.com/AFK-in-RL/tsubasa/conf"
+	"github.com/AFK-in-RL/yamabiko/internal/approute"
 )
 
 func TestValidateYamabikoDoc(t *testing.T) {
@@ -26,6 +28,20 @@ tun-addr = "10.9.0.2/24"
 	}
 	if err := validateYamabikoDoc(mustDoc(t, base+"[fec]\nenabled = true\ntarget = 0.0001\n")); err != nil {
 		t.Fatalf("fec target should validate: %v", err)
+	}
+	if err := validateYamabikoDoc(mustDoc(t, base+`max-rate = "30M"`+"\n")); err != nil {
+		t.Fatalf("max-rate should validate: %v", err)
+	}
+	if err := validateYamabikoDoc(mustDoc(t, base+`max-rate = "30"`+"\n")); err == nil {
+		t.Fatal("a max-rate without its unit validated")
+	}
+	if err := validateYamabikoDoc(mustDoc(t, base+`conn-window = "64M"`+"\n")); err != nil {
+		t.Fatalf("conn-window should validate: %v", err)
+	}
+	for _, bad := range []string{"64", "128K", "1.5M", "-1M"} {
+		if err := validateYamabikoDoc(mustDoc(t, base+`conn-window = "`+bad+`"`+"\n")); err == nil {
+			t.Fatalf("a conn-window of %q validated", bad)
+		}
 	}
 	for name, extra := range map[string]string{
 		"name and address rules together": "[route]\nrules = [\"cidr,8.8.8.0/24,direct\", \"suffix,example.com,direct\", \"domain,ads.example,block\", \"keyword,cdn,proxy\", \"list,cn.txt,direct\"]\n",
@@ -123,7 +139,6 @@ socks-listen = "127.0.0.1:1080"
 		{"unknown key", base + `fec-enabld = true` + "\n"},
 		{"unspecified tun", strings.Replace(base, `10.9.0.2/24`, `0.0.0.0/0`, 1)},
 		{"array for scalar", base + `transport = ["udp"]` + "\n"},
-		{"competitive cc without cc", base + "[cc]\ncompete = true\n"},
 		{"fec target not a number", base + "[fec]\ntarget = lots\n"},
 		{"fec target out of range", base + "[fec]\ntarget = 1.5\n"},
 		{"negative fec target", base + "[fec]\ntarget = -0.001\n"},
@@ -154,7 +169,7 @@ socks-listen = "127.0.0.1:1080"
 
 func TestExampleConfigsValidate(t *testing.T) {
 	t.Setenv("TSUBASA_PASSWORD", "")
-	for _, path := range []string{"../../yamabiko.example.toml", "../../deploy/yamabiko.toml.example"} {
+	for _, path := range []string{"../../yamabiko.example.toml", "../../deploy/yamabiko.toml.example", "../../deploy/yamabiko-lanes.toml.example"} {
 		t.Run(path, func(t *testing.T) {
 			b, err := os.ReadFile(path)
 			if err != nil {
@@ -167,7 +182,33 @@ func TestExampleConfigsValidate(t *testing.T) {
 			if err := validateYamabikoDoc(d); err != nil {
 				t.Fatalf("semantic validation: %v", err)
 			}
+			if path == "../../yamabiko.example.toml" { // copied on every system, some of which have no routing by application
+				addrRules, _ := splitRules(d.Strs("route.rules"))
+				if p, err := appPolicy(d, addrRules); err != nil || !p.Empty() {
+					t.Fatalf("it asks for routing by application (%v)", err)
+				}
+			}
 		})
+	}
+}
+
+// [apps] turned off is off, also beside an address rule, which needs no [apps].
+func TestAppsTurnedOffHaveNoSay(t *testing.T) {
+	for on, want := range map[string]approute.Bucket{"true": approute.Direct, "false": approute.Proxy} {
+		d, err := conf.Parse([]byte("[apps]\nenabled = " + on + "\ndirect = [\"game.exe\"]\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := appPolicy(d, []string{"cidr,203.0.113.0/24,direct"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := p.Lookup("game.exe"); got != want {
+			t.Errorf("enabled = %s: game.exe goes %v, want %v", on, got, want)
+		}
+		if got, ok := p.MatchIP(netip.MustParseAddr("203.0.113.9")); !ok || got != approute.Direct {
+			t.Errorf("enabled = %s: the address rule sends its network %v", on, got)
+		}
 	}
 }
 
@@ -183,7 +224,7 @@ tun-addr = "10.9.0.2/24"
 		t.Fatal(err)
 	}
 	addr := freeTCPAddr(t)
-	stop, err := runControl(addr, &fakeControlTransport{}, []string{"a", "b"}, cfgPath, nil, nil, nil, nil)
+	stop, _, err := runControl(addr, &fakeControlTransport{}, []string{"a", "b"}, cfgPath, nil, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,7 +259,7 @@ func TestControlFieldsDoesNotOverwriteUnreadableConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	addr := freeTCPAddr(t)
-	stop, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, cfgPath, nil, nil, nil, nil)
+	stop, _, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, cfgPath, nil, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -247,7 +288,7 @@ func TestControlFieldsRejectsUnknownJSONField(t *testing.T) {
 		t.Fatal(err)
 	}
 	addr := freeTCPAddr(t)
-	stop, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, cfgPath, nil, nil, nil, nil)
+	stop, _, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, cfgPath, nil, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,4 +312,71 @@ func TestControlFieldsRejectsUnknownJSONField(t *testing.T) {
 
 func postText(url, body string) (*http.Response, error) {
 	return http.Post(url, "text/plain", strings.NewReader(body))
+}
+
+// The look in a config: it needs the name to ask for and the udp transport, it
+// takes the obfuscation's place, and "none" is no look.
+func TestValidateTheLook(t *testing.T) {
+	t.Setenv("TSUBASA_PASSWORD", "")
+	base := `
+password = "pw"
+server = "198.51.100.4:443"
+tun-addr = "10.9.0.2/24"
+`
+	for name, extra := range map[string]string{
+		"the look with its name":                                       "look = \"quic\"\nlook-name = \"www.example.org\"\n",
+		"the TLS look over tcp":                                        "look = \"tls\"\nlook-name = \"www.example.org\"\ntransport = \"tcp\"\n",
+		"the TLS look under TCP headers":                               "look = \"tls\"\nlook-name = \"www.example.org\"\ntransport = \"faketcp\"\n",
+		"the look named for UDP where TCP headers are the fallback":    "look = \"quic\"\nlook-name = \"www.example.org\"\ntransport = \"faketcp-auto\"\n",
+		"the look named for UDP where TCP is the fallback":             "look = \"quic\"\nlook-name = \"www.example.org\"\ntransport = \"auto\"\n",
+		"no look, written none":                                        "look = \"none\"\n",
+		"a name kept without the look, as a form keeps what was typed": "look = \"none\"\nlook-name = \"www.example.org\"\n",
+	} {
+		if err := validateYamabikoDoc(mustDoc(t, base+extra)); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	for name, tc := range map[string]struct{ extra, want string }{
+		"the look without a name":         {"look = \"quic\"\n", "look-name"},
+		"the QUIC look over tcp":          {"look = \"quic\"\nlook-name = \"www.example.org\"\ntransport = \"tcp\"\n", `which is "tls"`},
+		"the TLS look over udp":           {"look = \"tls\"\nlook-name = \"www.example.org\"\n", `which is "quic"`},
+		"the QUIC look under TCP headers": {"look = \"quic\"\nlook-name = \"www.example.org\"\ntransport = \"faketcp\"\n", `which is "tls"`},
+		"a look and a TLS of its own":     {"look = \"tls\"\nlook-name = \"www.example.org\"\ntransport = \"tcp\"\ntcp-sni = \"www.example.org\"\n", "tcp-sni"},
+		"the look and the obfuscation":    {"look = \"quic\"\nlook-name = \"www.example.org\"\n[obfs]\nenabled = true\n", "obfuscation"},
+		"a look that is not one":          {"look = \"http\"\nlook-name = \"www.example.org\"\n", "look"},
+	} {
+		err := validateYamabikoDoc(mustDoc(t, base+tc.extra))
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: %v; want an error containing %q", name, err, tc.want)
+		}
+	}
+}
+
+// The form shows no look as "none" and writes no look key for it; a look it
+// writes back as it was, with its name.
+func TestFieldsWriteTheLook(t *testing.T) {
+	plain := mustDoc(t, "password = \"pw\"\nserver = \"198.51.100.4:443\"\ntun-addr = \"10.9.0.2/24\"\n")
+	f := fieldsFromDoc(plain)
+	if f.Look != "none" || f.LookName != "" {
+		t.Fatalf("a config without a look reads as look %q, name %q", f.Look, f.LookName)
+	}
+	if out := composeTOML(f, "pw"); strings.Contains(out, "look") {
+		t.Fatalf("a form with no look wrote:\n%s", out)
+	}
+	f.Look, f.LookName = "quic", "www.example.org"
+	again := mustDoc(t, composeTOML(f, "pw"))
+	if again.Str("look", "") != "quic" || again.Str("look-name", "") != "www.example.org" {
+		t.Fatalf("the look written by the form reads back as %q, %q", again.Str("look", ""), again.Str("look-name", ""))
+	}
+	if err := validateYamabikoDoc(again); err != nil {
+		t.Fatal(err)
+	}
+	// The exits of such a config are probed by the look's handshake, to its name.
+	targets, _, err := checkTargets(again)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(targets) != 1 || targets[0].Look != "quic" || targets[0].SNI != "www.example.org" {
+		t.Fatalf("probe targets %+v", targets)
+	}
 }

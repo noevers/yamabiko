@@ -71,7 +71,11 @@ The first runs the core over an adapter a test plays, against an exit in the
 test: a page through the tunnel, a page of a direct network sent out from
 the core, a blocked name answered at once, IPv6 refused, a probe asked from
 inside the tunnel with its answer back at the desk, the control plane asked
-without a port. The second makes the calls the extension makes, in its
+without a port. `-run RunTunnelCarriesIPv6` is the same with IPv6 carried
+(`route.ipv6 = "tunnel"`): the adapter told its IPv6 address, a page over
+IPv6. The extension's part of that, giving the adapter the address, is in
+the Swift, which the continuous build compiled and linked with 300.04; like
+the rest of it, it has not run. The second makes the calls the extension makes, in its
 order. `GOOS=ios go build ./mobile ./internal/yamabiko` passes, and the
 Swift is written against the header gobind generates from package `mobile`.
 

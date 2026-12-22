@@ -18,9 +18,9 @@
 //     lane's (Lane), so that the connections to them are;
 //   - a name ruled block is answered at once: no such name;
 //   - a name no rule names is, when Auto is on, sorted by asking a resolver
-//     through the tunnel what a client in China would be told. An address in
-//     China means the name is served from there, and from then on it is
-//     treated as direct; anything else leaves it foreign.
+//     through the tunnel what a client on a domestic network would be told.
+//     An address that goes direct means the name is served domestically, and
+//     from then on it is treated as direct; anything else leaves it foreign.
 //
 // Answers are then read for their addresses. Where the system's split by
 // address -- the direct set outside the tunnel, the rest inside -- would send
@@ -64,10 +64,16 @@ type Options struct {
 	// Refuse6 answers every AAAA question with no address: IPv6 is refused
 	// while the tunnel is up, and an application told of none does not try.
 	Refuse6 bool
+	// Carry6 is the other way: IPv6 goes through the tunnel, and nowhere
+	// else. A name that goes direct is given no IPv6 address, an AAAA
+	// question about a name not sorted yet is held as its A question is, and
+	// the IPv6 addresses the tunnel answers with are remembered for their
+	// lanes.
+	Carry6 bool
 	// Domestic asks resolvers outside the tunnel. Tunnel asks through it; it is
 	// what probes go by, and the second resort when Domestic does not answer.
 	Domestic, Tunnel Resolver
-	// Subnet is the network in China a probe asks for.
+	// Subnet is the domestic network a probe asks as for.
 	Subnet netip.Prefix
 	// Own reports a local port as one of the resolvers' own sockets, whose
 	// packets the desk must let through untouched.
@@ -108,7 +114,7 @@ type Stats struct {
 	Domestic      uint64 `json:"domestic"`       // sorted domestic by a probe, then or earlier
 	Foreign       uint64 `json:"foreign"`        // sorted foreign
 	BySite        uint64 `json:"by_site"`        // of those, sorted by another name of the same site
-	Rechecked     uint64 `json:"rechecked"`      // domestic answers with no address in China, checked by a probe
+	Rechecked     uint64 `json:"rechecked"`      // domestic answers with no address that goes direct, checked by a probe
 	Corrected     uint64 `json:"corrected"`      // of those, found foreign and asked again through the tunnel
 	Probes        uint64 `json:"probes"`         // probes sent
 	ProbesFailed  uint64 `json:"probes_failed"`  // probes that got no answer
@@ -213,7 +219,7 @@ func New(opt Options) *Desk {
 	}
 	d := &Desk{
 		opt:       opt,
-		table:     newTable(opt.Direct, opt.Skip),
+		table:     newTable(opt.Direct, opt.Skip, opt.Carry6),
 		classes:   map[string]class{},
 		sites:     map[string]class{},
 		probes:    map[string]*probe{},
@@ -256,10 +262,20 @@ func (d *Desk) SetRules(r *Rules) bool {
 func (d *Desk) Run(ctx context.Context) {
 	tick := time.NewTicker(30 * time.Second)
 	defer tick.Stop()
+	// Not the tunnel's: its routes may not be made yet, and a connection
+	// opened now would go beside it.
+	if w, ok := d.opt.Domestic.(interface{ Warm() }); ok {
+		w.Warm()
+	}
 	for {
 		d.drain()
 		select {
 		case <-ctx.Done():
+			for _, r := range []Resolver{d.opt.Domestic, d.opt.Tunnel} {
+				if c, ok := r.(interface{ Close() }); ok {
+					c.Close() // before the routes go: nothing is opened once they have
+				}
+			}
 			d.mu.Lock()
 			d.enqueue(d.table.reset(), nil)
 			d.mu.Unlock()
@@ -278,6 +294,14 @@ func (d *Desk) Run(ctx context.Context) {
 			d.sweepCacheLocked(now)
 			d.mu.Unlock()
 		}
+	}
+}
+
+// TunnelUp says the tunnel's routes are made: the resolvers asked through it
+// may open their connections now.
+func (d *Desk) TunnelUp() {
+	if w, ok := d.opt.Tunnel.(interface{ Warm() }); ok {
+		w.Warm()
 	}
 }
 
@@ -346,7 +370,7 @@ func (d *Desk) route(c change) {
 // RouteOutbound is given each packet read from the adapter. It returns false
 // for a DNS question the desk answers itself.
 func (d *Desk) RouteOutbound(pkt []byte) (forward bool) {
-	u, ok := parseUDP4(pkt)
+	u, ok := parseUDP(pkt)
 	if !ok || u.Dst.Port() != 53 {
 		return true
 	}
@@ -363,6 +387,13 @@ func (d *Desk) RouteOutbound(pkt []byte) (forward bool) {
 		d.answer(u, reply(u.Payload, q, rcodeOK))
 		return false
 	}
+	// With IPv6 carried, what goes direct has no IPv6 address: its AAAA
+	// question is answered with none, here and below.
+	six := q.Type == typeAAAA && d.opt.Carry6
+	none := func() bool {
+		d.answer(u, reply(u.Payload, q, rcodeOK))
+		return false
+	}
 	verdict, rule := d.rules.Load().Match(q.Name)
 	switch verdict {
 	case Block:
@@ -371,6 +402,10 @@ func (d *Desk) RouteOutbound(pkt []byte) (forward bool) {
 		d.record(now, q, Decision{Verdict: "block", By: rule.Text})
 		return false
 	case Direct:
+		if six {
+			d.count(func(s *Stats) { s.Questions++; s.Refused6++ })
+			return none()
+		}
 		d.count(func(s *Stats) { s.Questions++; s.Direct++ })
 		d.resolve(u, q, Direct, rule.Text, false)
 		return false
@@ -385,6 +420,11 @@ func (d *Desk) RouteOutbound(pkt []byte) (forward bool) {
 		return d.onward(u, q, Decision{}, now)
 	}
 	if c, ok := d.sorted(d.classes, q.Name, now); ok {
+		if c.domestic && six {
+			d.stats.Refused6++
+			d.mu.Unlock()
+			return none()
+		}
 		if c.domestic {
 			d.stats.Domestic++
 			d.mu.Unlock()
@@ -404,6 +444,11 @@ func (d *Desk) RouteOutbound(pkt []byte) (forward bool) {
 		// Another name of the same site has been sorted: this one goes the
 		// same way at once.
 		d.stats.BySite++
+		if c.domestic && six {
+			d.stats.Refused6++
+			d.mu.Unlock()
+			return none()
+		}
 		if c.domestic {
 			d.stats.Domestic++
 			d.mu.Unlock()
@@ -417,7 +462,7 @@ func (d *Desk) RouteOutbound(pkt []byte) (forward bool) {
 		d.mu.Unlock()
 		return d.onward(u, q, Decision{Verdict: "foreign", By: "site"}, now)
 	}
-	if q.Type != typeA || failed {
+	if q.Type != typeA && !six || failed {
 		// Only an address answer is worth holding back for a probe. Other
 		// questions about a name not sorted yet go on as they are, and so
 		// do all of them while a failed probe waits to be tried again.
@@ -489,7 +534,7 @@ func binaryID(msg []byte) uint16 { return uint16(msg[0])<<8 | uint16(msg[1]) }
 // route first, or because the name turned out to be for the domestic
 // resolvers to answer.
 func (d *Desk) RouteInbound(pkt []byte) (deliver bool) {
-	u, ok := parseUDP4(pkt)
+	u, ok := parseUDP(pkt)
 	if !ok || u.Src.Port() != 53 {
 		return true
 	}
@@ -521,7 +566,7 @@ func (d *Desk) RouteInbound(pkt []byte) (deliver bool) {
 			// until it runs out, for each copy a retransmission brings back.
 			return false
 		}
-		if d.opt.Auto && q.Type == typeA {
+		if d.opt.Auto && (q.Type == typeA || q.Type == typeAAAA) { // an AAAA answer is held only where its question was
 			if p := d.probes[siteOf(q.Name)]; p != nil {
 				if w := p.waiters[key]; w != nil && w.q.Name == q.Name {
 					w.resp = append([]byte(nil), pkt...)
@@ -554,7 +599,7 @@ func (d *Desk) RouteInbound(pkt []byte) (deliver bool) {
 	return false
 }
 
-// ask asks, through the tunnel, what a client in China would be told name
+// ask asks, through the tunnel, what a domestic client would be told name
 // resolves to. known is false when no answer came.
 func (d *Desk) ask(name string) (domestic, known bool) {
 	msg, ok := buildQuery(uint16(d.seq.Add(1)*40503), name, typeA, d.opt.Subnet)
@@ -649,9 +694,12 @@ func (d *Desk) probe(site, name string) {
 	}
 	if known {
 		for _, w := range waiters {
-			if domestic {
+			switch {
+			case domestic && w.q.Type == typeAAAA:
+				d.stats.Refused6++
+			case domestic:
 				d.stats.Domestic++
-			} else {
+			default:
 				d.stats.Foreign++
 			}
 			if w.q.Name != name {
@@ -669,6 +717,9 @@ func (d *Desk) probe(site, name string) {
 			by = "site"
 		}
 		switch {
+		case known && domestic && w.q.Type == typeAAAA:
+			// It goes direct, and so by IPv4: no IPv6 address for it.
+			d.answer(w.from, reply(w.query, w.q, rcodeOK))
 		case known && domestic:
 			// The domestic resolvers answer it; what the tunnel said is dropped.
 			d.resolve(datagram{Src: w.from.Src, Dst: w.from.Dst, Payload: w.query}, w.q, None, by, by == "site")
@@ -686,8 +737,8 @@ func (d *Desk) probe(site, name string) {
 // copied: the caller's packet is free to be reused.
 //
 // A name sorted only by its site (provisional) whose domestic answer has no
-// address in China is checked by a probe of its own before the answer goes:
-// a site served from China may still have a name that is not, and a domestic
+// address that goes direct is checked by a probe of its own before the answer
+// goes: a site served domestically may still have a name that is not, and a domestic
 // resolver may answer some names with addresses that are not theirs. If the probe
 // finds it foreign, the question is asked through the tunnel instead.
 func (d *Desk) resolve(u datagram, q question, verdict Verdict, by string, provisional bool) {
@@ -741,7 +792,7 @@ func (d *Desk) resolve(u datagram, q question, verdict Verdict, by string, provi
 					resp = tresp
 					_, _, _, _, addrs, _ = parseResponse(resp)
 					dec.Verdict, dec.By, dec.Asked = "foreign", "probe", "tunnel"
-					dec.Note = "its site is served from China, this name is not"
+					dec.Note = "its site is served domestically, this name is not"
 					d.count(func(s *Stats) { s.Corrected++; s.Domestic--; s.Foreign++ })
 				}
 			}
@@ -765,7 +816,7 @@ func (d *Desk) resolve(u datagram, q question, verdict Verdict, by string, provi
 // answer sends a DNS message to the application that asked u, as from the
 // resolver it asked.
 func (d *Desk) answer(u datagram, msg []byte) {
-	if pkt, ok := buildUDP4(u.Dst, u.Src, msg); ok {
+	if pkt, ok := buildUDP(u.Dst, u.Src, msg); ok {
 		_ = d.opt.ToApp(pkt)
 	}
 }
@@ -878,7 +929,7 @@ func (d *Desk) Snapshot() Stats {
 // that the name is resolved where it will be reached from. Anything else goes
 // by the lane of the name its destination last answered.
 func (d *Desk) Lane(pkt []byte) string {
-	if u, ok := parseUDP4(pkt); ok && u.Dst.Port() == 53 {
+	if u, ok := parseUDP(pkt); ok && u.Dst.Port() == 53 {
 		if _, q, ok := parseQuery(u.Payload); ok && q.Class == classIN {
 			if v, rule := d.rules.Load().Match(q.Name); v == Proxy {
 				return rule.Lane
@@ -886,10 +937,21 @@ func (d *Desk) Lane(pkt []byte) string {
 		}
 		return ""
 	}
-	if len(pkt) < 20 || pkt[0]>>4 != 4 {
-		return ""
+	if dst, ok := Destination(pkt); ok {
+		return d.LaneOf(dst)
 	}
-	return d.LaneOf(netip.AddrFrom4([4]byte(pkt[16:20])))
+	return ""
+}
+
+// Destination is the address an IP packet of either family is for.
+func Destination(pkt []byte) (netip.Addr, bool) {
+	switch {
+	case len(pkt) >= 20 && pkt[0]>>4 == 4:
+		return netip.AddrFrom4([4]byte(pkt[16:20])), true
+	case len(pkt) >= 40 && pkt[0]>>4 == 6:
+		return netip.AddrFrom16([16]byte(pkt[24:40])), true
+	}
+	return netip.Addr{}, false
 }
 
 // LaneOf is the lane a connection to addr goes by; "" is the exit in use.
@@ -907,6 +969,13 @@ func (d *Desk) DropAnswers() {
 	clear(d.cache)
 	clear(d.renewals)
 }
+
+// Net is the rule of the narrowest network a list holds for addr, and how
+// many bits long that network is; nil for none.
+func (d *Desk) Net(addr netip.Addr) (*Rule, int) { return d.rules.Load().Net(addr) }
+
+// Networks are the lists' networks by the route each needs (Rules.Networks).
+func (d *Desk) Networks() (outside, inside []netip.Prefix) { return d.rules.Load().Networks() }
 
 // Try says which way name would go and why, without asking anyone: the rule
 // that names it, or how a probe sorted it, or neither.

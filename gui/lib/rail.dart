@@ -6,7 +6,7 @@
 
 import 'dart:math' as math;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'l10n.dart';
 import 'theme.dart';
@@ -669,7 +669,23 @@ class Track {
 /// are carrying trains, which are held in reserve, which are closed.
 class TrackBoard extends StatelessWidget {
   final List<Track> tracks;
-  const TrackBoard(this.tracks, {super.key});
+
+  /// What each track carried at each poll of the last while, in datagrams a
+  /// second both ways, oldest first, by the track's id.
+  final Map<int, List<double>> carried;
+  const TrackBoard(this.tracks, {super.key, this.carried = const {}});
+
+  /// The most any track carried at a poll: the top of every track's strip, so
+  /// that one track's can be read against another's.
+  double get scale {
+    var top = 0.0;
+    for (final samples in carried.values) {
+      for (final v in samples) {
+        if (v > top) top = v;
+      }
+    }
+    return top;
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -712,9 +728,33 @@ class TrackBoard extends StatelessWidget {
               SizedBox(
                   width: 22, child: ServiceMark(tracks[i].service, size: 20)),
               const SizedBox(width: 10),
-              Expanded(
+              SizedBox(
+                  width: 124,
                   child: Text(tracks[i].state,
+                      overflow: TextOverflow.ellipsis,
                       style: cell(strong: tracks[i].active))),
+              Expanded(
+                  child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                child: Tooltip(
+                  message: tr('What this track carried, last 2 minutes'),
+                  waitDuration: const Duration(milliseconds: 400),
+                  child: SizedBox(
+                    height: 28,
+                    child: CustomPaint(
+                        key: ValueKey('carried:${tracks[i].id}'),
+                        painter: CarriedPainter(
+                            samples: carried[tracks[i].id] ?? const [],
+                            scale: scale,
+                            color: tracks[i].dead
+                                ? context.inkFaint
+                                : (tracks[i].active
+                                    ? context.lineColor
+                                    : context.inkSoft),
+                            rail: context.rule)),
+                  ),
+                ),
+              )),
               SizedBox(
                   width: 92,
                   child: Text(
@@ -737,6 +777,74 @@ class TrackBoard extends StatelessWidget {
       ]),
     );
   }
+}
+
+/// CarriedPainter draws a track as a rail along the bottom and, on it, what
+/// the track carried at each poll: newest at the right edge, as the traffic
+/// chart under the boards has it, and against a scale the tracks share.
+class CarriedPainter extends CustomPainter {
+  /// Datagrams a second, oldest first.
+  final List<double> samples;
+
+  /// What the full height stands for; nothing is drawn over the rail at 0.
+  final double scale;
+
+  /// How many samples the width holds; with fewer, the left is rail alone.
+  static const capacity = 120;
+  final Color color, rail;
+  CarriedPainter(
+      {required this.samples,
+      required this.scale,
+      required this.color,
+      required this.rail});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final base = size.height - 1;
+    canvas.drawLine(
+        Offset(0, base),
+        Offset(size.width, base),
+        Paint()
+          ..color = rail
+          ..strokeWidth = 2
+          ..strokeCap = StrokeCap.round);
+    final n = samples.length > capacity ? capacity : samples.length;
+    if (n == 0 || scale <= 0 || size.width < 40) return;
+    final from = samples.length - n;
+    // A track that carried too little to rise a pixel off its rail is drawn
+    // as the rail alone: a line lying on it says nothing.
+    var most = 0.0;
+    for (var i = from; i < samples.length; i++) {
+      if (samples[i] > most) most = samples[i];
+    }
+    if (most / scale * (base - 1) < 1) return;
+    final step = size.width / (capacity - 1);
+    double x(int i) => size.width - (n - 1 - i) * step;
+    double y(double v) => base - (v / scale).clamp(0.0, 1.0) * (base - 1);
+    final line = Path()..moveTo(x(0), y(samples[from]));
+    for (var i = 1; i < n; i++) {
+      line.lineTo(x(i), y(samples[from + i]));
+    }
+    final area = Path.from(line)
+      ..lineTo(x(n - 1), base)
+      ..lineTo(x(0), base)
+      ..close();
+    canvas.drawPath(area, Paint()..color = color.withValues(alpha: 0.16));
+    canvas.drawPath(
+        line,
+        Paint()
+          ..color = color
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.6
+          ..strokeJoin = StrokeJoin.round);
+  }
+
+  @override
+  bool shouldRepaint(CarriedPainter old) =>
+      old.samples != samples ||
+      old.scale != scale ||
+      old.color != color ||
+      old.rail != rail;
 }
 
 /// A lane, as the core reports it: a name for a choice of exit, which a rule
@@ -776,6 +884,14 @@ class Lane {
       : (on != exit
           ? tr('At {on} until {exit} answers', {'on': on, 'exit': exit})
           : tr('In service'));
+
+  /// What the lane's node loses, or what the lane refused while closed; none
+  /// when there is nothing to say.
+  String? get figure => closed
+      ? (refused > 0 ? tr('{n} refused', {'n': refused}) : null)
+      : (loss > 0
+          ? tr('{pct} % lost', {'pct': (loss * 100).toStringAsFixed(1)})
+          : null);
 }
 
 /// LaneBoard lists the lanes: where each is set, how it is doing, and the
@@ -820,23 +936,38 @@ class LaneBoard extends StatelessWidget {
                       overflow: TextOverflow.ellipsis,
                       style: cell(strong: true))),
               Expanded(
-                  child: Text(lanes[i].state,
-                      overflow: TextOverflow.ellipsis,
-                      style: cell(
-                          color: lanes[i].closed
-                              ? context.stopped
-                              : context.inkSoft))),
-              SizedBox(
-                  width: 92,
-                  child: Text(
-                      lanes[i].closed || lanes[i].loss <= 0
-                          ? '—'
-                          : tr('{pct} % lost', {
-                              'pct': (lanes[i].loss * 100).toStringAsFixed(1)
-                            }),
-                      textAlign: TextAlign.right,
-                      style: cell(color: context.inkSoft))),
-              const SizedBox(width: 14),
+                  child: Stack(alignment: Alignment.centerLeft, children: [
+                Positioned.fill(
+                    child: CustomPaint(
+                        key: ValueKey('reach:${lanes[i].name}'),
+                        painter: ReachPainter(lanes[i].service,
+                            color: switch (lanes[i].service) {
+                              Service.normal => context.lineColor,
+                              Service.delayed => context.late,
+                              _ => context.stopped,
+                            }))),
+                Container(
+                    color: context.board,
+                    padding: const EdgeInsets.only(right: 12),
+                    child: Text.rich(
+                        TextSpan(children: [
+                          TextSpan(text: lanes[i].state),
+                          if (lanes[i].figure != null)
+                            TextSpan(
+                                text: '  ·  ${lanes[i].figure}',
+                                style: TextStyle(
+                                    color: lanes[i].closed
+                                        ? context.stopped
+                                        : context.inkFaint)),
+                        ]),
+                        overflow: TextOverflow.ellipsis,
+                        maxLines: 1,
+                        style: cell(
+                            color: lanes[i].closed
+                                ? context.stopped
+                                : context.inkSoft))),
+              ])),
+              const SizedBox(width: 10),
               SizedBox(
                 width: 170,
                 child: busy == lanes[i].name
@@ -876,6 +1007,52 @@ class LaneBoard extends StatelessWidget {
       ]),
     );
   }
+}
+
+/// ReachPainter draws a lane across its row as a line: whole to a station at
+/// the right end where the lane is at the node it is set to, in dashes where
+/// it waits for that node at another, and in dashes to a buffer stop short of
+/// the end where it is closed.
+class ReachPainter extends CustomPainter {
+  final Service service;
+  final Color color;
+  ReachPainter(this.service, {required this.color});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.width < 40) return;
+    final y = size.height / 2;
+    final stroke = Paint()
+      ..color = color.withValues(alpha: 0.55)
+      ..strokeWidth = 2
+      ..strokeCap = StrokeCap.round;
+    const station = 4.0;
+    final closed = service == Service.suspended;
+    final end = closed ? size.width * 0.5 : size.width - 2 * station - 2;
+    if (service == Service.normal) {
+      canvas.drawLine(Offset(2, y), Offset(end, y), stroke);
+    } else {
+      for (var x = 2.0; x < end; x += 10) {
+        canvas.drawLine(Offset(x, y), Offset(math.min(x + 5, end), y), stroke);
+      }
+    }
+    if (closed) {
+      canvas.drawLine(Offset(end + 3, y - 6), Offset(end + 3, y + 6),
+          stroke..strokeWidth = 3);
+      return;
+    }
+    canvas.drawCircle(
+        Offset(end + station + 1, y),
+        station,
+        Paint()
+          ..color = color
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2);
+  }
+
+  @override
+  bool shouldRepaint(ReachPainter old) =>
+      old.service != service || old.color != color;
 }
 
 /// A stop on a [LineMap].

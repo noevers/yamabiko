@@ -128,7 +128,7 @@ type addrTTL struct {
 }
 
 // parseResponse reads a response: its ID, question, result code, whether it
-// was cut short (TC), and the IPv4 addresses in its answer section, whatever
+// was cut short (TC), and the addresses in its answer section, whatever
 // name each is under -- an answer reached through aliases lists them under the
 // last alias.
 func parseResponse(msg []byte) (id uint16, q question, rcode int, truncated bool, addrs []addrTTL, ok bool) {
@@ -157,8 +157,11 @@ func parseResponse(msg []byte) (id uint16, q question, rcode int, truncated bool
 		if data+rdlen > len(msg) {
 			return 0, q, 0, false, nil, false
 		}
-		if typ == typeA && class == classIN && rdlen == 4 {
+		switch {
+		case typ == typeA && class == classIN && rdlen == 4:
 			addrs = append(addrs, addrTTL{netip.AddrFrom4([4]byte(msg[data : data+4])), ttl})
+		case typ == typeAAAA && class == classIN && rdlen == 16:
+			addrs = append(addrs, addrTTL{netip.AddrFrom16([16]byte(msg[data : data+16])), ttl})
 		}
 		off = data + rdlen
 	}

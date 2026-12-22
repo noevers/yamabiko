@@ -71,6 +71,23 @@ func nodesFromDoc(d *conf.Doc) ([]subscribe.Node, error) {
 	return out, nil
 }
 
+// tunMTU is the adapter's MTU: tun-mtu, or else what a session carries in one
+// datagram over one hop, less where any node is behind a chain (via), as the
+// hop's mtu allows: the adapter stands while nodes change, so it fits every
+// node from the start.
+func tunMTU(d *conf.Doc) int {
+	mtu := 1380
+	if nodes, err := nodesFromDoc(d); err == nil {
+		for _, n := range nodes {
+			if n.Via != "" {
+				_, mtu = relay.CarriedSizes(d.Int("mtu", 1452))
+				break
+			}
+		}
+	}
+	return d.Int("tun-mtu", mtu)
+}
+
 // pickNode returns the node named by active, or the first node if active is
 // empty. A missing explicit selection is rejected instead of silently routing
 // through a different node.
@@ -102,15 +119,14 @@ func configPassword(d *conf.Doc) string {
 // nodeBuild is everything needed to bring up the active node: a config with the
 // node's credentials/obfs overlaid, where to reach it, and how.
 type nodeBuild struct {
-	Cfg         relay.Config
-	Addr        string // host:port
-	UseTCP      bool
-	UseReality  bool
-	UseQUIC     bool
-	SNI         string
-	RealityKey  string
-	RealitySID  string
-	Fingerprint string
+	Cfg    relay.Config
+	Addr   string // host:port
+	UseTCP bool
+	SNI    string
+	// Via is the key of the chain of relays that carries the session, if any:
+	// Addr is then its first relay, and Cfg the session's with the server at
+	// its end.
+	Via []byte
 }
 
 // applyNode overlays a node's per-node settings onto base: the PSK comes from
@@ -121,7 +137,11 @@ func applyNode(base relay.Config, n subscribe.Node, globalPSK []byte) nodeBuild 
 	if n.Password != "" {
 		globalPSK = pskFor(n.Password)
 	}
-	return shapeNode(base, n, globalPSK)
+	nb := shapeNode(base, n, globalPSK)
+	if n.Via != "" {
+		nb.Via = pskFor(n.Via)
+	}
+	return nb
 }
 
 // shapeNode is applyNode with the key already in hand: validating a config
@@ -133,13 +153,26 @@ func shapeNode(base relay.Config, n subscribe.Node, psk []byte) nodeBuild {
 	if n.ObfsPrefix != "" {
 		cfg.ObfsPrefix = n.ObfsPrefix
 	}
-	cfg.Transport = relayTransportForYamabiko(n.Transport)
-	return nodeBuild{
-		Cfg: cfg, Addr: n.Server, UseTCP: n.Transport == yamabikoTransportTCP,
-		UseReality: n.Transport == yamabikoTransportReality, SNI: n.SNI,
-		UseQUIC:    n.Transport == yamabikoTransportQUIC,
-		RealityKey: n.PublicKey, RealitySID: n.ShortID, Fingerprint: n.Fingerprint,
+	// The look is the node's too: one node may have it and the next not.
+	cfg.Look, cfg.LookName = n.Look, ""
+	sni := n.SNI
+	if n.Look != "" {
+		// The name is the look's: nothing else wraps the wire, neither the
+		// obfuscation nor, over TCP, a TLS of its own.
+		cfg.LookName, cfg.Obfs, sni = n.SNI, false, ""
 	}
+	cfg.Transport = relayTransportForYamabiko(n.Transport)
+	return nodeBuild{Cfg: cfg, Addr: n.Server, UseTCP: n.Transport == yamabikoTransportTCP, SNI: sni}
+}
+
+// appPolicy is the policy of [apps], whose lists count where it is enabled, and
+// of the rules about addresses, which need no [apps].
+func appPolicy(d *conf.Doc, addrRules []string) (*approute.Policy, error) {
+	p := approute.NewPolicy(nil, nil, nil)
+	if d.Bool("apps.enabled", false) {
+		p = approute.NewPolicy(d.Strs("apps.direct"), d.Strs("apps.smart"), d.Strs("apps.proxy"))
+	}
+	return p, applyRules(p, addrRules)
 }
 
 // applyRules loads the rules about addresses into a policy, one per line:
@@ -275,7 +308,7 @@ func startOnNode(cfgPath, name string) (note string, code int, err error) {
 	if err != nil {
 		return "", http.StatusInternalServerError, fmt.Errorf("composed config invalid: %w", err)
 	}
-	if err := conf.WriteFileAtomic(cfgPath, []byte(toml), 0o600); err != nil {
+	if err := writeFileAtomic(cfgPath, []byte(toml), 0o600); err != nil {
 		return "", http.StatusInternalServerError, err
 	}
 	return fmt.Sprintf("yamabiko starts on %q the next time it starts", name), http.StatusAccepted, nil

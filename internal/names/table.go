@@ -54,6 +54,7 @@ type entry struct {
 type table struct {
 	direct  *Set                  // the addresses the system sends outside the tunnel
 	skip    func(netip.Addr) bool // addresses never to route
+	carry6  bool                  // the tunnel carries IPv6: its addresses are remembered, for their lanes
 	hold    time.Duration         // how long an answer counts, at least
 	max     int                   // how many addresses to remember
 	entries map[netip.Addr]*entry
@@ -65,18 +66,21 @@ type table struct {
 	laneConflicts uint64
 }
 
-func newTable(direct *Set, skip func(netip.Addr) bool) *table {
-	return &table{direct: direct, skip: skip, hold: time.Hour, max: 8192, entries: map[netip.Addr]*entry{}}
+func newTable(direct *Set, skip func(netip.Addr) bool, carry6 bool) *table {
+	return &table{direct: direct, skip: skip, carry6: carry6, hold: time.Hour, max: 8192, entries: map[netip.Addr]*entry{}}
 }
 
 // routable reports whether a is an address the desk may route: a public
 // unicast one that nothing has set apart.
 func (t *table) routable(a netip.Addr) bool {
-	if !a.Is4() || !a.IsGlobalUnicast() || a.IsPrivate() || a.IsLoopback() || a.IsLinkLocalUnicast() {
+	if !a.IsGlobalUnicast() || a.IsPrivate() || a.IsLoopback() || a.IsLinkLocalUnicast() {
 		return false
 	}
-	b := a.As4()
-	if b[0] == 100 && b[1]&0xC0 == 64 { // 100.64.0.0/10, carrier NAT
+	if !a.Is4() {
+		if !t.carry6 {
+			return false
+		}
+	} else if b := a.As4(); b[0] == 100 && b[1]&0xC0 == 64 { // 100.64.0.0/10, carrier NAT
 		return false
 	}
 	return t.skip == nil || !t.skip(a)
@@ -125,6 +129,9 @@ func (t *table) learn(now time.Time, name string, verdict Verdict, veto bool, ad
 				continue // it goes where the address goes, and can change nothing
 			}
 			tunnel = true
+		}
+		if !tunnel && !a.Is4() {
+			continue // IPv6 has no way but the tunnel: there is no route outside to make
 		}
 		e := t.entries[a]
 		if e == nil {

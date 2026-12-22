@@ -163,7 +163,7 @@ func (d *Desk) fromCache(u datagram, q question, dec Decision, now time.Time) (s
 		d.renewals[holdKey{u.Src, u.Dst, binaryID(u.Payload)}] = renewal{key, c.renewal}
 		forward = true
 	}
-	pkt, ok := buildUDP4(u.Dst, u.Src, msg)
+	pkt, ok := buildUDP(u.Dst, u.Src, msg)
 	if !ok {
 		return false, false
 	}

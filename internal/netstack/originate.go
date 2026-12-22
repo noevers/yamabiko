@@ -94,6 +94,27 @@ func NewOriginator(mtu uint32, local, dnsResolver netip.Addr, out func([]byte) e
 	return o, nil
 }
 
+// AddAddress gives the stack another address to originate from. With an IPv6
+// one a target that is an IPv6 address is reached, from it; without, the
+// stack has no way to such a target and the dial fails.
+func (o *Originator) AddAddress(a netip.Addr) error {
+	a = a.Unmap()
+	if !a.IsValid() || a.IsUnspecified() || a.IsMulticast() {
+		return errors.New("netstack: an originator's address must be a usable unicast address")
+	}
+	proto := ipv4.ProtocolNumber
+	if a.Is6() {
+		proto = ipv6.ProtocolNumber
+	}
+	if err := o.stack.AddProtocolAddress(nicID, tcpip.ProtocolAddress{
+		Protocol:          proto,
+		AddressWithPrefix: tcpip.AddrFromSlice(a.AsSlice()).WithPrefix(),
+	}, stack.AddressProperties{}); err != nil {
+		return errf("add address", err)
+	}
+	return nil
+}
+
 // Inject feeds a tunnel reply packet into the stack.
 func (o *Originator) Inject(pkt []byte) {
 	if len(pkt) == 0 {
@@ -137,8 +158,8 @@ func (o *Originator) Close() {
 // (host:port) through the tunnel. Domains are resolved via the configured
 // overseas resolver (through the tunnel).
 func (o *Originator) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	udp := network == "udp" || network == "udp4"
-	if network != "tcp" && network != "tcp4" && !udp {
+	udp := network == "udp" || network == "udp4" || network == "udp6"
+	if network != "tcp" && network != "tcp4" && network != "tcp6" && !udp {
 		return nil, errors.New("netstack: unsupported target network " + network)
 	}
 	host, portStr, err := net.SplitHostPort(addr)
@@ -169,19 +190,19 @@ func (o *Originator) DialContext(ctx context.Context, network, addr string) (net
 		}
 		ip = ips[0]
 	}
-	ip4 := ip.To4()
-	if ip4 == nil {
-		return nil, errors.New("netstack: IPv6 target not supported yet")
+	proto, a := ipv4.ProtocolNumber, ip.To4()
+	if a == nil {
+		proto, a = ipv6.ProtocolNumber, ip.To16()
 	}
-	full := tcpip.FullAddress{NIC: nicID, Addr: tcpip.AddrFromSlice(ip4), Port: uint16(port)}
+	full := tcpip.FullAddress{NIC: nicID, Addr: tcpip.AddrFromSlice(a), Port: uint16(port)}
 	if udp {
-		c, err := gonet.DialUDP(o.stack, nil, &full, ipv4.ProtocolNumber)
+		c, err := gonet.DialUDP(o.stack, nil, &full, proto)
 		if err != nil {
 			return nil, err
 		}
 		return c, nil
 	}
-	return gonet.DialContextTCP(ctx, o.stack, full, ipv4.ProtocolNumber)
+	return gonet.DialContextTCP(ctx, o.stack, full, proto)
 }
 
 // dialDNS gives the Go resolver a connection to the configured resolver,

@@ -27,7 +27,21 @@ the node it is set to, whether it is in service, closed because that node has
 not answered, or still at its last node while the new one is awaited, the loss
 its node's session sees, and a choice of the node to set it to. The Names page
 offers the lanes beside direct, proxy and block in a rule's choice and says
-which lane a name took. The form has the lanes, one `name = node` to a line.
+which lane a name took.
+
+The **Settings** page is the configuration as a form, in seven sections:
+servers, routing, names, adapter or proxy, wire, loss repair, upkeep. Every
+setting the file has is in it, as the control its kind of value takes: a
+switch, a choice, a number, a length of time as a number and its unit, a list
+to add to and take from, rows for what comes in pairs (an exit's name and
+address, a lane and its server, a range and where it goes). A server is
+edited as its fields, not as its link, and a link pasted in becomes one. What
+the file leaves out is shown as what the program takes in its place and stays
+left out until it is changed. The password is set by typing one and is never
+shown. What yamabiko will not take is said in its own words before anything
+is written. **Raw TOML** on the same page is the file itself.
+
+![The settings page](docs/settings.png)
 
 The pictures here are drawn by the tests from made-up data:
 
@@ -37,13 +51,14 @@ flutter test --dart-define=PREVIEW=out test/board_test.dart --plain-name picture
 
 ## Prerequisites
 
-- Flutter SDK (3.x). Desktop toolchain: on Windows, Visual Studio with the
-  "Desktop development with C++" workload.
+- Flutter SDK 3.47 or later; the panel is written and tested with 3.50.3,
+  and takes Material from its own package, `material_ui`. Desktop toolchain:
+  on Windows, Visual Studio with the "Desktop development with C++" workload.
 - `flutter doctor` should be green for your target (windows/macos/linux).
 
 ## Build & run
 
-The Windows runner is checked in. Build or run it directly:
+The Windows and macOS runners are checked in. Build or run one directly:
 
 ```sh
 cd gui
@@ -51,9 +66,13 @@ flutter pub get
 flutter run -d windows
 ```
 
-Point it at a non-default core address with a dart-define:
+The panel asks the core where the `control` key of the `yamabiko.toml` beside
+it (or the one `YAMABIKO_CONFIG` names) says: a socket file (`unix:PATH`, PATH
+taken from that file's folder where it is relative) or an address and port. A
+dart-define names it outright:
 
 ```sh
+flutter run -d windows --dart-define=YAMABIKO_CONTROL=unix:C:\yamabiko\yamabiko.sock
 flutter run -d windows --dart-define=YAMABIKO_CONTROL=http://127.0.0.1:9301
 ```
 
@@ -69,9 +88,9 @@ Start **yamabiko-core** separately (elevated) with the control endpoint enabled
 in its TOML:
 
 ```toml
-control = "127.0.0.1:9301"
-exits   = ["tokyo=landing.example:15300", "osaka=backup.example:15300"]
-active  = "tokyo"
+control = "unix:yamabiko.sock"
+exits   = ["main=landing.example:15300", "backup=backup.example:15300"]
+active  = "main"
 ```
 
 Then this app shows the live path (RTT / bandwidth / loss / window / per-hop /
@@ -92,7 +111,8 @@ executable is in -- or name them with `YAMABIKO_CORE` and `YAMABIKO_CONFIG`
 -- and when yamabiko is not running the panel offers **Start service**. It
 starts yamabiko directly when the configuration only listens as a proxy
 (`socks-listen`), and through the system's prompt for administrator rights
-(UAC on Windows, `pkexec` on Linux) when it creates an adapter.
+(UAC on Windows, an administrator's password on a Mac, `pkexec` on Linux)
+when it creates an adapter.
 
 Closing the panel leaves the tunnel up. To stop yamabiko, or to start it
 again, open the menu on the **In service** pill at the top right; yamabiko
@@ -122,6 +142,48 @@ effect within seconds, without a restart.
 
 ![The devices page](docs/devices.png)
 
+## On a Mac
+
+The panel is `Yamabiko.app`, with yamabiko inside it
+(`Contents/Helpers/yamabiko`). An application is not a place to keep what
+changes, so the configuration is in the user's Library:
+
+```sh
+mkdir -p ~/Library/Application\ Support/yamabiko
+cp /Applications/Yamabiko.app/Contents/Resources/yamabiko.example.toml \
+   ~/Library/Application\ Support/yamabiko/yamabiko.toml
+```
+
+and with `control = "unix:yamabiko.sock"` in it the socket is in that folder
+too. `YAMABIKO_CORE` and `YAMABIKO_CONFIG` name others, as elsewhere.
+
+The application is signed to run locally and no more: there is no developer
+identity behind it and Apple has not seen it. A Mac that downloaded it does
+not open it at a double click. Once, either
+
+```sh
+xattr -dr com.apple.quarantine /Applications/Yamabiko.app
+```
+
+or open it, dismiss what the system says, and allow it under System Settings,
+Privacy & Security, **Open Anyway**.
+
+**Start service** asks for an administrator's password where the
+configuration makes an adapter: the system's own prompt, shown by
+`osascript`. yamabiko then runs as root; the configuration it writes back
+and the socket stay the user's. The window keeps the system's title bar. The
+menu-bar icon has Show and Quit; starting with the system is set under
+System Settings, General, Login Items.
+
+To build it, on a Mac with Xcode, Flutter and Go:
+
+```sh
+sh tools/macos/panel.sh OUT VERSION   # OUT/Yamabiko.app, OUT/yamabiko-VERSION-macos-panel.zip
+```
+
+It is built on GitHub's Macs, where its tests run and it is started once to
+see that it stays up. Nobody has used it on a Mac by hand yet.
+
 ## Verification
 
 Build the panel for a release from clean (`flutter clean`, then `flutter
@@ -142,5 +204,6 @@ a real proxy-mode yamabiko started, its log read, stopped through the control
 address, and started again. The prompt itself has to be tried by hand. The
 API contract is defined by `internal/yamabiko/control.go`.
 
-Only the Windows runner is provided and build-verified. macOS/Linux desktop
-packaging and tray integration require their own platform validation.
+The Windows runner is built and used. The macOS one is built and started on
+GitHub's Macs (see "On a Mac"), and has not been used by hand. There is no
+Linux runner; its packaging and tray need their own validation.

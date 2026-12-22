@@ -4,7 +4,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' as ui;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -93,10 +93,24 @@ void main() {
                             onSet: (l, e) => set.add((l, e))))))));
     await tester.pumpWidget(board());
     expect(find.text('media'), findsOneWidget);
-    expect(find.text('In service'), findsOneWidget);
-    expect(find.text('3.1 % lost'), findsOneWidget);
-    expect(find.text('Closed: kobe has not answered'), findsOneWidget);
-    expect(find.text('At tokyo until sendai answers'), findsOneWidget);
+    // Each lane's words: what it is doing, then what its node loses, or what
+    // the lane refused while it was closed.
+    expect(find.text('In service  ·  3.1 % lost', findRichText: true),
+        findsOneWidget);
+    expect(
+        find.text('Closed: kobe has not answered  ·  4 refused',
+            findRichText: true),
+        findsOneWidget);
+    expect(find.text('At tokyo until sendai answers', findRichText: true),
+        findsOneWidget);
+    // And each drawn across its row as it stands: whole, closed, waiting.
+    Service drawn(String lane) => (tester
+            .widget<CustomPaint>(find.byKey(ValueKey('reach:$lane')))
+            .painter! as ReachPainter)
+        .service;
+    expect(drawn('media'), Service.normal);
+    expect(drawn('work'), Service.suspended);
+    expect(drawn('games'), Service.delayed);
     // A node the configuration no longer lists is still shown as what the lane is set to.
     expect(find.text('sendai'), findsOneWidget);
     if (previewDir.isNotEmpty) {
@@ -187,7 +201,8 @@ void main() {
     expect(f.saved.single['lanes'], {'media': 'osaka', 'work': 'kobe'});
   });
 
-  testWidgets('the form reads the lanes and writes them back', (tester) async {
+  testWidgets('the form has each lane as a row, and writes them back',
+      (tester) async {
     bigWindow(tester, const Size(1600, 2400));
     Map<String, dynamic>? posted;
     final api = Api('http://127.0.0.1:9301', client: MockClient((r) async {
@@ -199,6 +214,10 @@ void main() {
           jsonEncode({
             'active': 'tokyo',
             'lanes': {'media': 'osaka'},
+            'node_specs': [
+              for (final n in ['tokyo', 'osaka', 'kobe'])
+                {'name': n, 'server': '198.51.100.1:443', 'transport': 'udp'}
+            ],
             'tun_mtu': 1380,
             'mtu': 1452,
             'fec_gen': 16,
@@ -211,26 +230,45 @@ void main() {
     await tester
         .pumpWidget(MaterialApp(home: Scaffold(body: SettingsView(api: api))));
     await tester.pumpAndSettle();
-    final box = find.byWidgetPredicate((w) =>
-        w is TextField &&
-        (w.decoration?.labelText ?? '').startsWith('Lanes, one'));
-    expect(box, findsOneWidget);
-    expect(tester.widget<TextField>(box).controller!.text, 'media = osaka');
-    await tester.enterText(box, 'media = osaka\nwork=kobe');
-    await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+    await tester.tap(find.byKey(const ValueKey('to:routing')));
     await tester.pumpAndSettle();
-    expect(posted?['lanes'], {'media': 'osaka', 'work': 'kobe'});
-    // A line that is no lane is said, and nothing is sent.
-    posted = null;
-    await tester.enterText(box, 'media');
-    await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+    Future<void> save() async {
+      posted = null;
+      await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+      await tester.pumpAndSettle();
+    }
+
+    // The lane the file has: its name in a field, its server chosen.
+    final names = find.byWidgetPredicate(
+        (w) => w is TextField && w.decoration?.hintText == 'name');
+    expect(names, findsOneWidget);
+    expect(tester.widget<TextField>(names).controller!.text, 'media');
+    expect(
+        find.descendant(
+            of: find.byKey(const ValueKey('lane-node:media')),
+            matching: find.text('osaka')),
+        findsOneWidget);
+    // Another: a row with a name and no server is no lane, and nothing is
+    // sent.
+    await tester.tap(find.byKey(const ValueKey('add-lane')));
     await tester.pumpAndSettle();
+    await tester.enterText(names.last, 'work');
+    await tester.pumpAndSettle();
+    await save();
     expect(posted, isNull);
-    expect(find.textContaining('is not a lane'), findsOneWidget);
-    // With none left the key goes, so the config has no [lanes].
-    await tester.enterText(box, '');
-    await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+    expect(find.text('A lane needs a name and a server.'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('lane-node:work')));
     await tester.pumpAndSettle();
+    await tester.tap(find.text('kobe').last);
+    await tester.pumpAndSettle();
+    await save();
+    expect(posted?['lanes'], {'media': 'osaka', 'work': 'kobe'});
+    // With none left the key goes, so the config has no [lanes].
+    while (find.byTooltip('Remove').evaluate().isNotEmpty) {
+      await tester.tap(find.byTooltip('Remove').first);
+      await tester.pumpAndSettle();
+    }
+    await save();
     expect(posted, isNotNull);
     expect(posted!.containsKey('lanes'), isFalse);
   });

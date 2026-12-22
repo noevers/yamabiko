@@ -45,7 +45,7 @@ type movingParts struct {
 // newMovingTunnel wraps the first client so that the run can move: between
 // the exits (one password and transport), or between the nodes (each its
 // own), as the config has them.
-func newMovingTunnel(ctx context.Context, mux *relay.TunMux, first relay.Transport, port *relay.TunPort, cancel context.CancelFunc, p movingParts) *liveClient {
+func newMovingTunnel(ctx context.Context, mux *tunMux, first relay.Transport, port *tunPort, cancel context.CancelFunc, p movingParts) *liveClient {
 	names := slices.Clone(p.exitNames)
 	if p.haveNode {
 		names = names[:0]
@@ -97,7 +97,7 @@ func newMovingTunnel(ctx context.Context, mux *relay.TunMux, first relay.Transpo
 	}
 
 	if p.haveNode {
-		l.build = func(name string, port *relay.TunPort) (relay.Transport, int, error) {
+		l.build = func(name string, port *tunPort) (relay.Transport, int, error) {
 			nodes := p.nodes
 			if p.cfgPath != "" { // as the config says now: a subscription may have changed it
 				if d, err := conf.ParseFile(p.cfgPath); err == nil {
@@ -129,7 +129,7 @@ func newMovingTunnel(ctx context.Context, mux *relay.TunMux, first relay.Transpo
 		}
 		return l
 	}
-	l.build = func(name string, port *relay.TunPort) (relay.Transport, int, error) {
+	l.build = func(name string, port *tunPort) (relay.Transport, int, error) {
 		i := slices.Index(p.exitNames, name)
 		if i < 0 || i >= len(p.addrs) {
 			return nil, 0, errUnknownTarget
@@ -153,17 +153,7 @@ func newMovingTunnel(ctx context.Context, mux *relay.TunMux, first relay.Transpo
 }
 
 // nodeClient is the client for a node at a resolved address.
-func nodeClient(nb nodeBuild, a *net.UDPAddr, port *relay.TunPort, insecure bool, keepalive time.Duration) relay.Transport {
-	if nb.UseQUIC {
-		return relay.NewStreamPacketClient(port, relay.QUICStreamDialer(a.String(), nb.SNI, nb.Cfg.Control), nb.Cfg)
-	}
-	if nb.UseReality {
-		dial := streamconn.RealityDialer(a.String(), streamconn.RealityClientConfig{
-			ServerName: nb.SNI, PublicKey: nb.RealityKey, ShortID: nb.RealitySID,
-			Fingerprint: nb.Fingerprint,
-		}, nb.Cfg.Control)
-		return relay.NewStreamPacketClient(port, dial, nb.Cfg)
-	}
+func nodeClient(nb nodeBuild, a *net.UDPAddr, port *tunPort, insecure bool, keepalive time.Duration) relay.Transport {
 	if nb.UseTCP {
 		var tlsConf *tls.Config
 		if nb.SNI != "" {
@@ -173,8 +163,18 @@ func nodeClient(nb nodeBuild, a *net.UDPAddr, port *relay.TunPort, insecure bool
 		// resolving the name again on a reconnect could give one they do not.
 		return relay.NewStreamPacketClient(port, relay.StreamDialerControl(a.String(), tlsConf, nb.Cfg.Control), nb.Cfg)
 	}
-	if w := relay.ObfsWarning(nb.Cfg.Obfs, a.String()); w != "" {
+	if w := relay.ObfsWarning(nb.Cfg.Obfs || nb.Cfg.Look != "", a.String()); w != "" {
 		log.Printf("yamabiko: %s", w)
+	}
+	if w := relay.FakeTCPWarning(nb.Cfg.Transport, nb.Cfg.Obfs, nb.Cfg.ObfsPrefix, nb.Cfg.Look, a.String()); w != "" {
+		log.Printf("yamabiko: %s", w)
+	}
+	if nb.Via != nil {
+		// The node's wire settings are for the hop to the first relay.
+		hop, inner := nb.Cfg, nb.Cfg
+		hop.PSK = nb.Via
+		inner.MaxWire, _ = relay.CarriedSizes(nb.Cfg.MaxWire)
+		return relay.NewCarriedClientVia(port, []*net.UDPAddr{a}, hop, inner, keepalive)
 	}
 	return relay.NewPacketClient(port, []*net.UDPAddr{a}, nb.Cfg, keepalive)
 }

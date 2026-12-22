@@ -3,12 +3,19 @@
 package yamabiko
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
+	"net/http"
+	"os"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/AFK-in-RL/tsubasa/conf"
 	"github.com/AFK-in-RL/yamabiko/internal/socks"
+	"github.com/AFK-in-RL/yamabiko/internal/subscribe"
 )
 
 func TestComposeTOMLPreservesNewTransportFields(t *testing.T) {
@@ -21,6 +28,8 @@ tcp-sni = "www.example.com"
 tcp-insecure = true
 socks-listen = "127.0.0.1:1080"
 reorder = false
+reorder-hold = "25ms"
+reorder-depth = 128
 verbose = true
 
 [route]
@@ -35,6 +44,8 @@ rules = ["cidr,8.8.8.0/24,direct"]
 		`tcp-insecure = true`,
 		`socks-listen = "127.0.0.1:1080"`,
 		`reorder   = false`,
+		`reorder-hold = "25ms"`,
+		`reorder-depth = 128`,
 		`verbose  = true`,
 		`rules = ["cidr,8.8.8.0/24,direct"]`,
 	} {
@@ -307,11 +318,14 @@ tun-addr = "10.9.0.2/24"
 tun = "yb0"
 tun-mtu = 1380
 mtu = 1452
+max-rate = "30M"
+conn-window = "64M"
 window = "auto"
 policy = "auto"
 calibrate = true
 pmtu = true
 keepalive = "15s"
+hop = "10m"
 report = "30s"
 autotune = "1m"
 verbose = true
@@ -322,6 +336,8 @@ tcp-sni = "example.com"
 tcp-insecure = true
 socks-listen = "0.0.0.0:1080"
 reorder = true
+reorder-hold = "30ms"
+reorder-depth = 512
 paths = 2
 dns = ["9.9.9.9"]
 [fec]
@@ -337,11 +353,12 @@ compete = true
 enabled = true
 prefix = "tls"
 [route]
-china-direct = true
+domestic = "jp"
 direct = ["192.0.2.0/24"]
 rules = ["suffix,example.com,direct"]
 ipv6 = "direct"
 split = "client"
+refresh = "6h"
 [apps]
 enabled = true
 smart-dns = "1.1.1.1"
@@ -372,17 +389,21 @@ url = "https://example.com/sub"
 updated = "2026-12-13T00:00:00Z"
 nodes = ["tsubasa://pw@198.51.100.2:443#b"]
 `)
-	// nodes, which SOCKS mode does not take yet, in a config of their own.
+	// nodes, which SOCKS mode does not take yet, in a config of their own; and
+	// the look, which the obfuscation of the config above leaves no room for.
 	withNodes := mustDoc(t, `
 password = "pw"
 nodes = ["tsubasa://pw@198.51.100.2:443#b"]
 active = "b"
 tun-addr = "10.9.0.2/24"
+look = "quic"
+look-name = "www.example.org"
 `)
 	// The test's configs must name every key yamabiko knows, or it tests less
 	// than it says.
 	for k := range knownKeys {
-		if k != "server" && !full.Has(k) && !withNodes.Has(k) { // server: the old spelling of exits
+		// server and route.china-direct: the old spellings of exits and route.domestic
+		if k != "server" && k != "route.china-direct" && !full.Has(k) && !withNodes.Has(k) {
 			t.Errorf("the test config lacks %s", k)
 		}
 	}
@@ -395,6 +416,9 @@ tun-addr = "10.9.0.2/24"
 			t.Fatal(err)
 		}
 		for _, k := range doc.Keys() {
+			if k == "cc.compete" {
+				continue // read from the files that have it and not used: no longer written
+			}
 			if !again.Has(k) {
 				t.Errorf("%s was dropped", k)
 				continue
@@ -403,5 +427,169 @@ tun-addr = "10.9.0.2/24"
 				t.Errorf("%s: %q became %q", k, a, b)
 			}
 		}
+	}
+}
+
+// The form is given each node as fields and sends fields back. A node it did
+// not change keeps its link as the file has it, written however it was, so
+// that the subscription still knows it for its own; one it changed, and one
+// it added, are written from the fields; a link pasted in whole is added;
+// the password is never sent out and is set by sending one in.
+func TestFieldsNodesAsFieldsAndThePassword(t *testing.T) {
+	cfgPath := t.TempDir() + string(os.PathSeparator) + "yamabiko.toml"
+	// The first link is written in an order of its own, which a link written
+	// from fields would not have.
+	kept := "tsubasa://p%40w@198.51.100.1:443?sni=www.example.org&transport=tcp&obfs=tls#n1"
+	original := "password = \"secret\"\ntun-addr = \"10.9.0.2/24\"\nactive = \"n1\"\n" +
+		"nodes = [\"" + kept + "\", \"tsubasa://b@198.51.100.2:15300#n2\"]\n\n" +
+		"[subscription]\nurl = \"https://sub.example/list\"\nupdated = \"2026-12-12T03:04:05Z\"\nnodes = [\"" + kept + "\"]\n"
+	if err := os.WriteFile(cfgPath, []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	addr := freeTCPAddr(t)
+	stop, _, err := runControl(addr, &fakeControlTransport{}, []string{"n1"}, cfgPath, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	get := func() map[string]any {
+		t.Helper()
+		resp, err := http.Get("http://" + addr + "/config/fields")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var f map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&f); err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	post := func(f map[string]any) (int, string) {
+		t.Helper()
+		b, _ := json.Marshal(f)
+		resp, err := http.Post("http://"+addr+"/config/fields", "application/json", bytes.NewReader(b))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(body)
+	}
+	written := func() *conf.Doc {
+		t.Helper()
+		d, err := conf.ParseFile(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+
+	f := get()
+	if _, sent := f["password"]; sent || f["has_password"] != true {
+		t.Fatalf("password sent out, or not said to be there: password %v, has_password %v", f["password"], f["has_password"])
+	}
+	specs, _ := f["node_specs"].([]any)
+	if len(specs) != 2 {
+		t.Fatalf("node_specs = %v", f["node_specs"])
+	}
+	first := specs[0].(map[string]any)
+	for k, want := range map[string]any{"name": "n1", "server": "198.51.100.1:443", "password": "p@w", "transport": "tcp", "obfs": true, "obfs_prefix": "tls", "sni": "www.example.org", "look": ""} {
+		if first[k] != want {
+			t.Errorf("first node's %s = %v, want %v", k, first[k], want)
+		}
+	}
+
+	// What holds where a key is left out, in the program's own figures.
+	defaults, _ := f["defaults"].(map[string]any)
+	codes, _ := defaults["countries"].([]any)
+	if len(codes) < 200 || !slices.Contains(codes, any("cn")) || !slices.Contains(codes, any("jp")) {
+		t.Errorf("the countries a form may choose: %d of them", len(codes))
+	}
+	delete(defaults, "countries")
+	if got, _ := json.Marshal(defaults); string(got) != `{"dns":["1.1.1.1","8.8.8.8"],"names_domestic":["223.5.5.5","119.29.29.29"],"names_probe":["8.8.8.8","8.8.4.4"],"names_serve_stale":"1h0m0s","names_subnet":"101.80.0.0/24","route_refresh":"24h0m0s"}` {
+		t.Errorf("defaults = %s", got)
+	}
+
+	// Sent back as it came: the file's links are the file's still.
+	if code, body := post(f); code != http.StatusOK {
+		t.Fatalf("unchanged form: %d %s", code, body)
+	}
+	if got := written().Strs("nodes"); !reflect.DeepEqual(got, []string{kept, "tsubasa://b@198.51.100.2:15300#n2"}) {
+		t.Fatalf("an unchanged form wrote the nodes as %q", got)
+	}
+	if written().Str("password", "") != "secret" {
+		t.Fatalf("an unchanged form changed the password")
+	}
+
+	// The second node renamed and moved to TCP, a third made in the form, a
+	// fourth pasted as a link; the first untouched.
+	f = get()
+	specs = f["node_specs"].([]any)
+	second := specs[1].(map[string]any)
+	second["name"], second["transport"] = "osaka", "tcp"
+	f["node_specs"] = append(specs, map[string]any{"name": "new", "server": "198.51.100.3:443", "password": "c d", "transport": "udp", "obfs": true, "obfs_prefix": "tls"})
+	f["nodes"] = []string{"tsubasa://e@198.51.100.4:443#pasted", kept}
+	f["password"] = "another"
+	if code, body := post(f); code != http.StatusOK {
+		t.Fatalf("changed form: %d %s", code, body)
+	}
+	d := written()
+	nodes := d.Strs("nodes")
+	if len(nodes) != 4 || nodes[0] != kept || nodes[3] != "tsubasa://e@198.51.100.4:443#pasted" {
+		t.Fatalf("nodes = %q", nodes)
+	}
+	for i, want := range []subscribe.Node{
+		{Name: "osaka", Server: "198.51.100.2:15300", Password: "b", Transport: "tcp"},
+		{Name: "new", Server: "198.51.100.3:443", Password: "c d", Transport: "udp", Obfs: true, ObfsPrefix: "tls"},
+	} {
+		got, err := subscribe.ParseURI(nodes[1+i])
+		if err != nil || got != want {
+			t.Errorf("node %d: %q reads as %+v (%v), want %+v", 1+i, nodes[1+i], got, err, want)
+		}
+	}
+	if d.Str("password", "") != "another" {
+		t.Errorf("password = %q, want the one sent in", d.Str("password", ""))
+	}
+	if got := d.Strs("subscription.nodes"); !reflect.DeepEqual(got, []string{kept}) {
+		t.Errorf("the subscription's own nodes = %q", got)
+	}
+
+	// Every node taken away: an empty list is a list, not the absence of one.
+	f = get()
+	f["node_specs"] = []any{}
+	f["nodes"] = []string{}
+	f["exits"] = []string{"a=198.51.100.9:15300"}
+	f["active"] = "a"
+	if code, body := post(f); code != http.StatusOK {
+		t.Fatalf("form without nodes: %d %s", code, body)
+	}
+	if got := written().Strs("nodes"); len(got) != 0 {
+		t.Errorf("nodes left after all were taken away: %q", got)
+	}
+
+	// A form that knows nothing of node_specs sends links alone, and they
+	// are the nodes.
+	f = get()
+	delete(f, "node_specs")
+	f["nodes"] = []string{"tsubasa://z@198.51.100.7:443#plain"}
+	f["exits"] = []string{}
+	f["active"] = "plain"
+	if code, body := post(f); code != http.StatusOK {
+		t.Fatalf("form with links alone: %d %s", code, body)
+	}
+	if got := written().Strs("nodes"); !reflect.DeepEqual(got, []string{"tsubasa://z@198.51.100.7:443#plain"}) {
+		t.Errorf("nodes = %q", got)
+	}
+
+	// A node whose fields make no link is refused, and the file stays.
+	before, _ := os.ReadFile(cfgPath)
+	f = get()
+	f["node_specs"] = []any{map[string]any{"name": "bad", "server": "no-port", "password": "x", "transport": "udp"}}
+	if code, _ := post(f); code != http.StatusBadRequest {
+		t.Fatalf("a node without a port: %d, want 400", code)
+	}
+	if after, _ := os.ReadFile(cfgPath); string(after) != string(before) {
+		t.Fatalf("a refused form changed the file")
 	}
 }

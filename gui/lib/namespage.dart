@@ -2,12 +2,12 @@
 //
 // The names page: which way names go, and the rules that say so. yamabiko reads
 // the DNS questions on its adapter; a name a rule names goes the way the rule
-// says, and a name no rule names is sorted by asking what a client in China
+// says, and a name no rule names is sorted by asking what a domestic client
 // would be told (GET /names, GET /names/try, the rules in route.rules).
 
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'l10n.dart';
 import 'rail.dart';
@@ -74,12 +74,12 @@ class NamesReport {
 String reason(String verdict, String by) {
   if (by == 'probe') {
     return verdict == 'domestic'
-        ? tr('served from China, by a probe')
+        ? tr('served domestically, by a probe')
         : tr('served from abroad, by a probe');
   }
   if (by == 'site') {
     return verdict == 'domestic'
-        ? tr('served from China, as the rest of its site')
+        ? tr('served domestically, as the rest of its site')
         : tr('served from abroad, as the rest of its site');
   }
   if (by.isEmpty) return tr('no rule names it');
@@ -505,7 +505,9 @@ class _NamesViewState extends State<NamesView> {
             initialValue: rule.value,
             decoration: InputDecoration(
                 isDense: true,
-                hintText: rule.kind == 'list' ? 'cn.txt' : 'example.com'),
+                // A list is a file beside the config, or an address.
+                hintText:
+                    rule.kind == 'list' ? 'cn.txt · https://…' : 'example.com'),
             onChanged: (v) => setState(() {
               rule.value = v;
               _dirty = true;
