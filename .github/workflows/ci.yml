@@ -27,6 +27,18 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - name: the Windows GUI
+        if: runner.os == 'Windows'
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: test and build the Windows GUI
+        if: runner.os == 'Windows'
+        working-directory: gui
+        run: |
+          flutter pub get
+          flutter test
+          flutter build windows --release
       - run: go build ./...
       - run: go vet ./...
       - name: the same for macOS, from Linux

@@ -326,6 +326,7 @@ func RunTunnel(ctx context.Context, config []byte, dev relay.PacketIO, opt Tunne
 	go func() { muxEnded <- mux.Run(ctx) }()
 
 	clientCtx, stopFirst := context.WithCancel(ctx)
+	defer stopFirst()
 	keepalive := doc.Dur("keepalive", 15*time.Second)
 	insecure := doc.Bool("tcp-insecure", false)
 	var client relay.Transport
