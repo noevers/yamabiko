@@ -43,20 +43,23 @@ jobs:
           flutter build windows --release
 
       - name: the Wintun runtime
-        shell: bash
+        shell: pwsh
         run: |
-          set -euo pipefail
-          WINTUN_URL="https://www.wintun.net/builds/wintun-0.14.1.zip"
-          WINTUN_SHA256="07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51"
-          curl --fail --silent --show-error --location "$WINTUN_URL" \
-            --output "$RUNNER_TEMP/wintun.zip"
-          printf '%s  %s\n' "$WINTUN_SHA256" "$RUNNER_TEMP/wintun.zip" | sha256sum --check --status
-          unzip -p "$RUNNER_TEMP/wintun.zip" wintun/bin/amd64/wintun.dll \
-            > "$GITHUB_WORKSPACE/wintun.dll"
-          unzip -p "$RUNNER_TEMP/wintun.zip" wintun/LICENSE.txt \
-            > "$GITHUB_WORKSPACE/WINTUN-LICENSE.txt"
-          test -s "$GITHUB_WORKSPACE/wintun.dll"
-          test -s "$GITHUB_WORKSPACE/WINTUN-LICENSE.txt"
+          $ErrorActionPreference = 'Stop'
+          $url = 'https://www.wintun.net/builds/wintun-0.14.1.zip'
+          $sha256 = '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51'
+          $zip = Join-Path $env:RUNNER_TEMP 'wintun.zip'
+          $extract = Join-Path $env:RUNNER_TEMP 'wintun-extracted'
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          if ((Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant() -ne $sha256) {
+            throw 'Wintun archive SHA-256 mismatch'
+          }
+          Remove-Item -LiteralPath $extract -Recurse -Force -ErrorAction SilentlyContinue
+          Expand-Archive -LiteralPath $zip -DestinationPath $extract -Force
+          Copy-Item (Join-Path $extract 'wintun/bin/amd64/wintun.dll') (Join-Path $env:GITHUB_WORKSPACE 'wintun.dll')
+          Copy-Item (Join-Path $extract 'wintun/LICENSE.txt') (Join-Path $env:GITHUB_WORKSPACE 'WINTUN-LICENSE.txt')
+          if (!(Test-Path (Join-Path $env:GITHUB_WORKSPACE 'wintun.dll'))) { throw 'wintun.dll was not extracted' }
+          if (!(Test-Path (Join-Path $env:GITHUB_WORKSPACE 'WINTUN-LICENSE.txt'))) { throw 'Wintun license was not extracted' }
 
       - name: version
         id: version
