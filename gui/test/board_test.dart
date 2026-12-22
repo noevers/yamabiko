@@ -889,8 +889,9 @@ void startingTheCore() {
     expect(exe, 'powershell.exe');
     expect(
         args.last,
-        "Start-Process -FilePath 'C:\\My Apps\\it''s\\yamabiko.exe' "
-        "-ArgumentList '-config','\"C:\\My Apps\\yamabiko.toml\"' -Verb RunAs -WindowStyle Hidden");
+        "try { Start-Process -FilePath 'C:\\My Apps\\it''s\\yamabiko.exe' "
+        "-ArgumentList '-config','\"C:\\My Apps\\yamabiko.toml\"' -Verb RunAs -WindowStyle Hidden -ErrorAction Stop; exit 0 } "
+        "catch { [Console]::Error.WriteLine(\$_.Exception.Message); exit 1 }");
     const u = CoreLauncher('/opt/y/yamabiko', '/etc/y.toml');
     final (unixExe, unixArgs) = u.command(windows: false, withRights: true);
     expect(unixExe, 'pkexec');

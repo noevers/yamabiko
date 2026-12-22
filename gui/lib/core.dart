@@ -67,9 +67,11 @@ class CoreLauncher {
         'Hidden',
         '-Command',
         // Start-Process joins its arguments with spaces and quotes none of them,
-        // so a path with a space in it carries its own double quotes.
-        'Start-Process -FilePath ${q(core)} -ArgumentList ${q('-config')},${q('"$config"')} '
-            '-Verb RunAs -WindowStyle Hidden',
+        // so a path with a space in it carries its own double quotes. The core
+        // stays detached, but PowerShell returns errors to the panel.
+        'try { Start-Process -FilePath ${q(core)} -ArgumentList ${q('-config')},${q('"$config"')} '
+            '-Verb RunAs -WindowStyle Hidden -ErrorAction Stop; exit 0 } '
+            'catch { [Console]::Error.WriteLine(\$_.Exception.Message); exit 1 }',
       ]
     );
   }
@@ -80,6 +82,28 @@ class CoreLauncher {
     final withRights = needsRights(await File(config).readAsString());
     final (exe, args) =
         command(windows: Platform.isWindows, withRights: withRights);
+    if (Platform.isWindows && withRights) {
+      // Start-Process launches the elevated core separately and returns, so
+      // waiting for PowerShell here does not wait for the tunnel to stop. It
+      // does let the GUI show an actual UAC/launch error instead of a vague
+      // connection-refused message after a hidden failure.
+      final result = await Process.run(exe, args);
+      if (result.exitCode != 0) {
+        final detail = [result.stderr, result.stdout]
+            .map((s) => s.toString().trim())
+            .where((s) => s.isNotEmpty)
+            .join('\n');
+        throw ProcessException(
+          exe,
+          args,
+          detail.isEmpty
+              ? 'the elevated launcher exited with code ${result.exitCode}'
+              : detail,
+          result.exitCode,
+        );
+      }
+      return;
+    }
     await Process.start(exe, args, mode: ProcessStartMode.detached);
   }
 }
