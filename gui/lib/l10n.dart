@@ -726,7 +726,6 @@ const Map<String, String> zh = {
   'Active node': '当前节点',
   'node name': '节点名称',
   'Lanes (advanced)': '分线（高级）',
-  'Extra direct CIDRs (one per line)': '额外直连 CIDR（每行一个）',
   'Route rules (advanced)': '路由规则（高级）',
   'Transport defaults': '传输默认设置',
   'Form': '表单',
