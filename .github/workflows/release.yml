@@ -1,0 +1,78 @@
+name: release
+
+# Build the Windows release archive (with the Flutter control panel) and
+# publish it as a GitHub Release. Triggered manually (workflow_dispatch) or by
+# pushing a tag v*.
+#
+# The archive is built by deploy/build-release.sh with PANEL_DIR pointed at the
+# Flutter panel as `flutter build windows --release` leaves it. The Windows
+# archive carries the panel beside the command, so it is not built without one.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (defaults to version.Version)"
+        required: false
+        default: ""
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.5'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: the Flutter panel
+        working-directory: gui
+        run: |
+          flutter pub get
+          flutter build windows --release
+
+      - name: version
+        id: version
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.version }}" ]; then
+            VERSION="${{ inputs.version }}"
+          elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/}"
+            VERSION="${VERSION#v}"
+          else
+            # yamabiko prints the version from github.com/AFK-in-RL/tsubasa/version,
+            # whose default is this. There is no version.go in this tree.
+            VERSION="1.0.0-rc.2.5"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "release version: $VERSION"
+
+      - name: build the Windows archive
+        shell: bash
+        env:
+          PANEL_DIR: "${{ github.workspace }}/gui/build/windows/x64/runner/Release"
+        run: ./deploy/build-release.sh "${{ steps.version.outputs.version }}" windows/amd64
+
+      - name: publish the release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.version.outputs.version }}
+          name: v${{ steps.version.outputs.version }}
+          files: |
+            dist/yamabiko-${{ steps.version.outputs.version }}-windows-amd64.zip
+            dist/SHA256SUMS-${{ steps.version.outputs.version }}
+          draft: false
+          prerelease: ${{ contains(steps.version.outputs.version, 'rc') }}
+          generate_release_notes: true
