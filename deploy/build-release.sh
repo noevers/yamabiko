@@ -8,7 +8,9 @@
 # Environment: PANEL_DIR, the desktop panel as `flutter build windows --release`
 #        leaves it in gui/build/windows/x64/runner/Release: a Windows archive
 #        with yamabiko in it carries the panel beside it, and is not built
-#        without.
+#        without; WINTUN_DLL, the official Windows Wintun runtime DLL to put
+#        beside yamabiko.exe, and WINTUN_LICENSE, its licence text (both
+#        required for a Windows archive).
 #
 # Output: dist/yamabiko-VERSION-OS-ARCH.tar.gz (.zip for Windows, which package
 # managers there unpack), each holding the command
@@ -97,6 +99,13 @@ for target in "${targets[@]}"; do
 		# panel then shows blanks for the icons added since.
 		go run ./gui/tool/checkicons "$PANEL_DIR"
 		cp -r "$PANEL_DIR"/. "$out/"
+		if [ -z "${WINTUN_DLL:-}" ] || [ ! -f "$WINTUN_DLL" ] ||
+			[ -z "${WINTUN_LICENSE:-}" ] || [ ! -f "$WINTUN_LICENSE" ]; then
+			echo "build-release: WINTUN_DLL and WINTUN_LICENSE must point to the official Wintun files for a Windows archive" >&2
+			exit 1
+		fi
+		cp "$WINTUN_DLL" "$out/wintun.dll"
+		cp "$WINTUN_LICENSE" "$out/WINTUN-LICENSE.txt"
 	fi
 	cp LICENSE NOTICE README.md README.ja.md CHANGELOG.md THREAT-MODEL.md yamabiko.example.toml "$out/"
 	# The README links to it; yamabiko's tree has none.

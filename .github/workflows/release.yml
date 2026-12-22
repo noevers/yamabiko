@@ -42,6 +42,22 @@ jobs:
           flutter pub get
           flutter build windows --release
 
+      - name: the Wintun runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          WINTUN_URL="https://www.wintun.net/builds/wintun-0.14.1.zip"
+          WINTUN_SHA256="07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51"
+          curl --fail --silent --show-error --location "$WINTUN_URL" \
+            --output "$RUNNER_TEMP/wintun.zip"
+          printf '%s  %s\n' "$WINTUN_SHA256" "$RUNNER_TEMP/wintun.zip" | sha256sum --check --status
+          unzip -p "$RUNNER_TEMP/wintun.zip" wintun/bin/amd64/wintun.dll \
+            > "$GITHUB_WORKSPACE/wintun.dll"
+          unzip -p "$RUNNER_TEMP/wintun.zip" wintun/LICENSE.txt \
+            > "$GITHUB_WORKSPACE/WINTUN-LICENSE.txt"
+          test -s "$GITHUB_WORKSPACE/wintun.dll"
+          test -s "$GITHUB_WORKSPACE/WINTUN-LICENSE.txt"
+
       - name: version
         id: version
         shell: bash
@@ -63,6 +79,8 @@ jobs:
         shell: bash
         env:
           PANEL_DIR: "${{ github.workspace }}/gui/build/windows/x64/runner/Release"
+          WINTUN_DLL: "${{ github.workspace }}/wintun.dll"
+          WINTUN_LICENSE: "${{ github.workspace }}/WINTUN-LICENSE.txt"
         run: ./deploy/build-release.sh "${{ steps.version.outputs.version }}" windows/amd64
 
       - name: publish the release
