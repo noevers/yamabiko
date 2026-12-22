@@ -14,6 +14,7 @@ import (
 	"github.com/AFK-in-RL/tsubasa/conf"
 	"github.com/AFK-in-RL/tsubasa/crypto"
 	"github.com/AFK-in-RL/tsubasa/relay"
+	"github.com/AFK-in-RL/tsubasa/streamconn"
 	"github.com/AFK-in-RL/yamabiko/internal/approute"
 	"github.com/AFK-in-RL/yamabiko/internal/names"
 	"github.com/AFK-in-RL/yamabiko/internal/subscribe"
@@ -119,10 +120,12 @@ func configPassword(d *conf.Doc) string {
 // nodeBuild is everything needed to bring up the active node: a config with the
 // node's credentials/obfs overlaid, where to reach it, and how.
 type nodeBuild struct {
-	Cfg    relay.Config
-	Addr   string // host:port
-	UseTCP bool
-	SNI    string
+	Cfg     relay.Config
+	Addr    string // host:port
+	UseTCP  bool
+	SNI     string
+	Reality streamconn.RealityClientConfig
+	UseQUIC bool
 	// Via is the key of the chain of relays that carries the session, if any:
 	// Addr is then its first relay, and Cfg the session's with the server at
 	// its end.
@@ -162,7 +165,7 @@ func shapeNode(base relay.Config, n subscribe.Node, psk []byte) nodeBuild {
 		cfg.LookName, cfg.Obfs, sni = n.SNI, false, ""
 	}
 	cfg.Transport = relayTransportForYamabiko(n.Transport)
-	return nodeBuild{Cfg: cfg, Addr: n.Server, UseTCP: n.Transport == yamabikoTransportTCP, SNI: sni}
+	return nodeBuild{Cfg: cfg, Addr: n.Server, UseTCP: n.Transport == yamabikoTransportTCP || n.Transport == yamabikoTransportReality || n.Transport == yamabikoTransportQUIC, SNI: sni, UseQUIC: n.Transport == yamabikoTransportQUIC, Reality: streamconn.RealityClientConfig{ServerName: n.SNI, PublicKey: n.PublicKey, ShortID: n.ShortID, Fingerprint: n.Fingerprint}}
 }
 
 // appPolicy is the policy of [apps], whose lists count where it is enabled, and

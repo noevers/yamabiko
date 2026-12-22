@@ -733,19 +733,33 @@ class _HomeShellState extends State<HomeShell>
     if (launcher == null || _starting) return;
     setState(() => _starting = true);
     try {
-      await launcher.start();
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-            content: Text(
-                tr('yamabiko could not be started: {error}', {'error': e}))));
+      try {
+        await launcher.start();
+      } catch (e) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+              content: Text(
+                  tr('yamabiko could not be started: {error}', {'error': e}))));
+        }
+        return;
       }
+      for (var i = 0; i < 24 && mounted && _status == null; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+        await _poll();
+      }
+      if (mounted && _status == null) {
+        final detail = await launcher.startupOutput() ??
+            'no response from the configured control endpoint after 12 seconds';
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+              duration: const Duration(seconds: 12),
+              content: Text(tr('yamabiko could not be started: {error}',
+                  {'error': detail}))));
+        }
+      }
+    } finally {
+      if (mounted) setState(() => _starting = false);
     }
-    for (var i = 0; i < 12 && mounted && _status == null; i++) {
-      await Future<void>.delayed(const Duration(milliseconds: 500));
-      await _poll();
-    }
-    if (mounted) setState(() => _starting = false);
   }
 
   @override

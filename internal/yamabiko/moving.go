@@ -140,6 +140,9 @@ func newMovingTunnel(ctx context.Context, mux *tunMux, first relay.Transport, po
 		if err := wireOutside(p.cfg.Control, rot[0], p.devName); err != nil {
 			return nil, 0, err
 		}
+		if strings.TrimSpace(p.doc.Str("transport", "udp")) == yamabikoTransportQUIC {
+			return relay.NewStreamPacketClient(port, relay.QUICStreamDialer(rot[0].String(), strings.TrimSpace(p.doc.Str("tcp-sni", "")), p.cfg.Control), p.cfg), i, nil
+		}
 		if _, ok := first.(*relay.StreamClient); ok {
 			var tlsConf *tls.Config
 			if sni := strings.TrimSpace(p.doc.Str("tcp-sni", "")); sni != "" {
@@ -155,13 +158,20 @@ func newMovingTunnel(ctx context.Context, mux *tunMux, first relay.Transport, po
 // nodeClient is the client for a node at a resolved address.
 func nodeClient(nb nodeBuild, a *net.UDPAddr, port *tunPort, insecure bool, keepalive time.Duration) relay.Transport {
 	if nb.UseTCP {
-		var tlsConf *tls.Config
-		if nb.SNI != "" {
-			tlsConf = streamconn.ClientTLSConfig(nb.SNI, insecure)
+		var dial func(context.Context) (net.Conn, error)
+		switch {
+		case nb.UseQUIC:
+			dial = relay.QUICStreamDialer(a.String(), nb.Reality.ServerName, nb.Cfg.Control)
+		case nb.Reality.PublicKey != "":
+			dial = streamconn.RealityDialer(a.String(), nb.Reality, nb.Cfg.Control)
+		default:
+			var tlsConf *tls.Config
+			if nb.SNI != "" {
+				tlsConf = streamconn.ClientTLSConfig(nb.SNI, insecure)
+			}
+			dial = relay.StreamDialerControl(a.String(), tlsConf, nb.Cfg.Control)
 		}
-		// The resolved address, which the routes keep outside the tunnel:
-		// resolving the name again on a reconnect could give one they do not.
-		return relay.NewStreamPacketClient(port, relay.StreamDialerControl(a.String(), tlsConf, nb.Cfg.Control), nb.Cfg)
+		return relay.NewStreamPacketClient(port, dial, nb.Cfg)
 	}
 	if w := relay.ObfsWarning(nb.Cfg.Obfs || nb.Cfg.Look != "", a.String()); w != "" {
 		log.Printf("yamabiko: %s", w)

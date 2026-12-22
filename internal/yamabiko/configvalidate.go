@@ -143,6 +143,9 @@ func validateYamabikoDoc(d *conf.Doc) error {
 	if err != nil {
 		return err
 	}
+	if len(nodes) == 0 && tp == yamabikoTransportReality {
+		return fmt.Errorf("transport=reality requires a structured nodes URI with sni, pbk and sid; global REALITY settings are not supported")
+	}
 	if len(nodes) == 0 && tp == yamabikoTransportQUIC && strings.TrimSpace(d.Str("tcp-sni", "")) == "" {
 		return fmt.Errorf("transport=quic requires tcp-sni (the TLS server name)")
 	}
