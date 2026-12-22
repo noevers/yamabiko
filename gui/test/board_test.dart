@@ -887,15 +887,42 @@ void startingTheCore() {
     expect(plainArgs, ['-config', l.config]);
     final (exe, args) = l.command(windows: true, withRights: true);
     expect(exe, 'powershell.exe');
+    expect(args.last, contains('Start-Process -FilePath powershell.exe'));
+    expect(args.last, contains('-Verb RunAs'));
+    expect(args.last, contains('catch { [Console]::Error.WriteLine'));
+    final encoded = RegExp(r'-EncodedCommand ([A-Za-z0-9+/=]+)')
+        .firstMatch(args.last)!
+        .group(1)!;
+    final bytes = base64.decode(encoded);
+    final body = String.fromCharCodes(List.generate(
+        bytes.length ~/ 2, (i) => bytes[i * 2] | (bytes[i * 2 + 1] << 8)));
+    expect(body, contains("-FilePath 'C:\\My Apps\\it''s\\yamabiko.exe'"));
+    expect(body,
+        contains("-ArgumentList '-config','\"C:\\My Apps\\yamabiko.toml\"'"));
     expect(
-        args.last,
-        "try { Start-Process -FilePath 'C:\\My Apps\\it''s\\yamabiko.exe' "
-        "-ArgumentList '-config','\"C:\\My Apps\\yamabiko.toml\"' -Verb RunAs -WindowStyle Hidden -ErrorAction Stop; exit 0 } "
-        "catch { [Console]::Error.WriteLine(\$_.Exception.Message); exit 1 }");
+        body,
+        contains(
+            "-RedirectStandardOutput 'C:\\My Apps\\yamabiko.toml.stdout.log'"));
+    expect(
+        body,
+        contains(
+            "-RedirectStandardError 'C:\\My Apps\\yamabiko.toml.stderr.log'"));
     const u = CoreLauncher('/opt/y/yamabiko', '/etc/y.toml');
     final (unixExe, unixArgs) = u.command(windows: false, withRights: true);
     expect(unixExe, 'pkexec');
     expect(unixArgs, ['/opt/y/yamabiko', '-config', '/etc/y.toml']);
+  });
+
+  test(
+      'startup output reads the core error logs without exposing them elsewhere',
+      () async {
+    final dir = await Directory.systemTemp.createTemp('yamabiko-startup-');
+    addTearDown(() => dir.delete(recursive: true));
+    final launcher = CoreLauncher('yamabiko.exe', '${dir.path}/yamabiko.toml');
+    await File(launcher.stderrLogPath).writeAsString('QUIC handshake failed');
+    await File(launcher.stdoutLogPath).writeAsString('startup details');
+    expect(await launcher.startupOutput(),
+        'QUIC handshake failed\nstartup details');
   });
 
   testWidgets('with yamabiko beside it, the suspended board offers to start it',

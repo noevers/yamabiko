@@ -6,13 +6,47 @@
 // by side the panel can start yamabiko, asking the system for those rights
 // where its configuration needs them.
 
+import 'dart:convert';
 import 'dart:io';
+
+String _powershellEncoded(String script) {
+  final bytes = <int>[];
+  for (final unit in script.codeUnits) {
+    bytes
+      ..add(unit & 0xff)
+      ..add((unit >> 8) & 0xff);
+  }
+  return base64.encode(bytes);
+}
 
 /// Where yamabiko and its configuration are, if the panel can find them.
 class CoreLauncher {
   final String core;
   final String config;
   const CoreLauncher(this.core, this.config);
+
+  String get stdoutLogPath => '$config.stdout.log';
+  String get stderrLogPath => '$config.stderr.log';
+
+  /// Recent output from a core that has not brought its control plane up yet.
+  Future<String?> startupOutput() async {
+    final parts = <String>[];
+    for (final path in [stderrLogPath, stdoutLogPath]) {
+      try {
+        final file = File(path);
+        if (!await file.exists()) continue;
+        final text = (await file.readAsString()).trim();
+        if (text.isNotEmpty) parts.add(text);
+      } on FileSystemException {
+        // The control-plane timeout below still gives a useful fallback.
+      }
+    }
+    if (parts.isEmpty) return null;
+    final joined = parts.join('\n');
+    return joined.length <= 6000
+        ? joined
+        : joined.substring(joined.length - 6000);
+  }
 
   /// Looks beside the panel's own executable for `yamabiko` (`yamabiko.exe` on
   /// Windows) and `yamabiko.toml`; `YAMABIKO_CORE` and `YAMABIKO_CONFIG` name
@@ -58,6 +92,19 @@ class CoreLauncher {
     if (!withRights) return (core, ['-config', config]);
     if (!windows) return ('pkexec', [core, '-config', config]);
     String q(String s) => "'${s.replaceAll("'", "''")}'";
+    // RunAs uses ShellExecute and cannot itself redirect stdout/stderr. Start
+    // an elevated PowerShell, then have that process start the core with both
+    // streams redirected. The encoded body avoids another layer of quoting.
+    final elevatedBody = 'try { \$p = Start-Process -FilePath ${q(core)} '
+        '-ArgumentList ${q('-config')},${q('"$config"')} '
+        '-RedirectStandardOutput ${q(stdoutLogPath)} '
+        '-RedirectStandardError ${q(stderrLogPath)} '
+        '-WindowStyle Hidden -Wait -PassThru -ErrorAction Stop; '
+        'exit \$p.ExitCode } catch { '
+        '[Console]::Error.WriteLine(\$_.Exception.Message); '
+        'try { [IO.File]::WriteAllText(${q(stderrLogPath)}, \$_.Exception.Message) } catch {}; '
+        'exit 1 }';
+    final encodedBody = _powershellEncoded(elevatedBody);
     return (
       'powershell.exe',
       [
@@ -66,10 +113,8 @@ class CoreLauncher {
         '-WindowStyle',
         'Hidden',
         '-Command',
-        // Start-Process joins its arguments with spaces and quotes none of them,
-        // so a path with a space in it carries its own double quotes. The core
-        // stays detached, but PowerShell returns errors to the panel.
-        'try { Start-Process -FilePath ${q(core)} -ArgumentList ${q('-config')},${q('"$config"')} '
+        'try { Start-Process -FilePath powershell.exe '
+            '-ArgumentList ${q('-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand $encodedBody')} '
             '-Verb RunAs -WindowStyle Hidden -ErrorAction Stop; exit 0 } '
             'catch { [Console]::Error.WriteLine(\$_.Exception.Message); exit 1 }',
       ]

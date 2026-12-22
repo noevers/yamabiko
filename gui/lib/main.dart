@@ -692,7 +692,7 @@ class _HomeShellState extends State<HomeShell>
     _checkedAt = null;
   }
 
-  /// Starts yamabiko and gives it a few seconds to come up before saying so.
+  /// Starts yamabiko and reports its startup log if the control plane stays down.
   Future<void> _startCore() async {
     final launcher = _launcher;
     if (launcher == null || _starting) return;
@@ -706,9 +706,19 @@ class _HomeShellState extends State<HomeShell>
                 tr('yamabiko could not be started: {error}', {'error': e}))));
       }
     }
-    for (var i = 0; i < 12 && mounted && _status == null; i++) {
+    for (var i = 0; i < 24 && mounted && _status == null; i++) {
       await Future<void>.delayed(const Duration(milliseconds: 500));
       await _poll();
+    }
+    if (mounted && _status == null) {
+      final detail = await launcher.startupOutput() ??
+          'no control response from 127.0.0.1:9301 after 12 seconds';
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            duration: const Duration(seconds: 12),
+            content: Text(tr('yamabiko could not be started: {error}',
+                {'error': detail}))));
+      }
     }
     if (mounted) setState(() => _starting = false);
   }
