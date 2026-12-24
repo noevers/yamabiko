@@ -15,6 +15,8 @@ github.com/noevers/tsubasa v0.0.0-20261222092114-d100b22ffcc9 h1:5arAuTTOWhYI57C
 github.com/noevers/tsubasa v0.0.0-20261222092114-d100b22ffcc9/go.mod h1:+mr/2QVAH9xFlQkH/83w8EsWROL5TdUSQeq0Er4g5S4=
 github.com/noevers/tsubasa v0.0.0-20261223002950-52989599f24a h1:/UBPe352/334VOIPwYwaiLqCGbauXU/OsWPsRkYaVEM=
 github.com/noevers/tsubasa v0.0.0-20261223002950-52989599f24a/go.mod h1:+mr/2QVAH9xFlQkH/83w8EsWROL5TdUSQeq0Er4g5S4=
+github.com/noevers/tsubasa v0.0.0-20261224092039-004314c87468 h1:xPn9yi8mfG16uTGdxbpmSppMzwcIE6waCbHq2P4mGnc=
+github.com/noevers/tsubasa v0.0.0-20261224092039-004314c87468/go.mod h1:+mr/2QVAH9xFlQkH/83w8EsWROL5TdUSQeq0Er4g5S4=
 github.com/pires/go-proxyproto v0.15.0 h1:dTshmNbFm/D+0+sbrxUuddPOZ5Y0B7c5NhtsBkm6LqI=
 github.com/pires/go-proxyproto v0.15.0/go.mod h1:OXsCrKwrK2tXS9YrI5tkHx5xaQlO8FH3lFW76orFh24=
 github.com/quic-go/go-ossfuzz-seeds v0.1.0 h1:APacT+iIaNF6fd8AGEiN3bT/Jtkd2jz4v4TzM7MFjy0=

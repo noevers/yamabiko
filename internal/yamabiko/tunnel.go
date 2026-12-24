@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/conf"
@@ -407,7 +408,7 @@ func RunTunnel(ctx context.Context, config []byte, dev relay.PacketIO, opt Tunne
 	log.Printf("yamabiko: the system's adapter: %s/%d mtu %d, %d networks to keep outside (route.split = %q), resolvers %v",
 		settings.Address, settings.Prefix, settings.MTU, len(settings.Outside), split, settings.DNS)
 	if ready != nil {
-		ready(settings, &Tunnel{control: newControl(live, live.names, "", nil, outside, desk, stop)})
+		ready(settings, &Tunnel{control: newControl(live, live.names, "", nil, outside, desk, stop, sys)})
 	}
 
 	select {
@@ -435,6 +436,10 @@ type systemDevice struct {
 	inside   chan []byte // sent from a stack of this program's, for the tunnel
 	failed   chan error
 	wait     *time.Timer
+
+	fromAppsDrops atomic.Uint64 // packets dropped because the tunnel queue was full
+	insideDrops   atomic.Uint64 // packets dropped because the internal stack queue was full
+	writeErrors   atomic.Uint64 // packets the adapter rejected on write
 
 	wmu    sync.Mutex
 	toHere func(pkt []byte) // gives that stack a packet from the tunnel
@@ -479,6 +484,7 @@ func (d *systemDevice) pump(ctx context.Context) {
 		select {
 		case d.fromApps <- append([]byte(nil), pkt...):
 		default: // the tunnel is not keeping up: dropped, as a full queue would
+			d.fromAppsDrops.Add(1)
 		}
 	}
 }
@@ -488,6 +494,7 @@ func (d *systemDevice) fromHere(pkt []byte) error {
 	select {
 	case d.inside <- append([]byte(nil), pkt...):
 	default:
+		d.insideDrops.Add(1)
 	}
 	return nil
 }
@@ -655,7 +662,23 @@ func (f dialFunc) DialContext(ctx context.Context, network, addr string) (net.Co
 func (d *systemDevice) toApps(pkt []byte) error {
 	d.wmu.Lock()
 	defer d.wmu.Unlock()
-	return d.dev.WritePacket(pkt)
+	if err := d.dev.WritePacket(pkt); err != nil {
+		d.writeErrors.Add(1)
+		return err
+	}
+	return nil
+}
+
+func (d *systemDevice) DiagnosticStats() map[string]uint64 {
+	out := map[string]uint64{
+		"from_apps_queue_drops": d.fromAppsDrops.Load(),
+		"inside_queue_drops":    d.insideDrops.Load(),
+		"adapter_write_errors":  d.writeErrors.Load(),
+	}
+	if w, ok := d.dev.(interface{ RingFullDrops() uint64 }); ok {
+		out["wintun_ring_full_drops"] = w.RingFullDrops()
+	}
+	return out
 }
 
 func (d *systemDevice) Close() error { return nil } // the adapter is the system's to close

@@ -133,6 +133,31 @@ func TestControlReadEndpointRequiresGET(t *testing.T) {
 	}
 }
 
+func TestControlStatusIncludesMuxDiagnostics(t *testing.T) {
+	addr := freeTCPAddr(t)
+	mux := newTunMux(nil)
+	stop, _, err := runControl(addr, &fakeControlTransport{}, []string{"a"}, "", nil, nil, nil, nil, mux)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+
+	resp, err := (&http.Client{Timeout: time.Second}).Get("http://" + addr + "/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var status struct {
+		TUNDiagnostics map[string]uint64 `json:"tun_diagnostics"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&status); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := status.TUNDiagnostics["mux_queue_drops"]; !ok || got != 0 {
+		t.Fatalf("mux_queue_drops = %d (present %t), want 0", got, ok)
+	}
+}
+
 func TestControlSwitchRequiresPOST(t *testing.T) {
 	addr := freeTCPAddr(t)
 	tr := &fakeControlTransport{}

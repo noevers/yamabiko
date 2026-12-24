@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -122,17 +123,26 @@ func pathsJSON(paths []link.PathStat) []map[string]any {
 	return out
 }
 
+func isNilDiagnosticProvider(v interface{ DiagnosticStats() map[string]uint64 }) bool {
+	rv := reflect.ValueOf(v)
+	return !rv.IsValid() || (rv.Kind() == reflect.Ptr && rv.IsNil())
+}
+
 // It returns a stop func. The listener is bound synchronously so a bad addr
 // fails fast. quit, when there is one, ends yamabiko as an interrupt would
 // (POST /quit): the panel has no other way to stop a core it started with
 // rights it does not have itself.
-func runControl(addr string, cli relay.Transport, exits []string, cfgPath string, engine *appengine.Engine, ns *netstack.Engine, desk *names.Desk, quit func()) (stop func(), where string, err error) {
+func runControl(addr string, cli relay.Transport, exits []string, cfgPath string, engine *appengine.Engine, ns *netstack.Engine, desk *names.Desk, quit func(), muxes ...*tunMux) (stop func(), where string, err error) {
+	var mux *tunMux
+	if len(muxes) > 0 {
+		mux = muxes[0]
+	}
 	ln, where, err := controlListen(addr, cfgPath)
 	if err != nil {
 		return nil, "", err
 	}
 	srv := &http.Server{
-		Handler:           newControl(cli, exits, cfgPath, engine, ns, desk, quit),
+		Handler:           newControl(cli, exits, cfgPath, engine, ns, desk, quit, mux),
 		ConnContext:       markSocket,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
@@ -157,7 +167,11 @@ func runControl(addr string, cli relay.Transport, exits []string, cfgPath string
 // requests. A run with no address to listen on -- inside a phone's VPN
 // service, where another application could reach a local port -- asks it
 // directly (Tunnel.Control).
-func newControl(cli relay.Transport, exits []string, cfgPath string, engine *appengine.Engine, ns *netstack.Engine, desk *names.Desk, quit func()) http.Handler {
+func newControl(cli relay.Transport, exits []string, cfgPath string, engine *appengine.Engine, ns *netstack.Engine, desk *names.Desk, quit func(), systems ...interface{ DiagnosticStats() map[string]uint64 }) http.Handler {
+	var system interface{ DiagnosticStats() map[string]uint64 }
+	if len(systems) > 0 {
+		system = systems[0]
+	}
 	var configMu sync.Mutex // serializes config read-modify-write operations
 	status := func() map[string]any {
 		i := cli.ActiveServer()
@@ -184,6 +198,9 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, engine *app
 		}
 		if desk != nil {
 			m["names"] = desk.Snapshot()
+		}
+		if system != nil && !isNilDiagnosticProvider(system) {
+			m["tun_diagnostics"] = system.DiagnosticStats()
 		}
 		if f, ok := cli.(interface{ Finishing() []map[string]any }); ok {
 			if old := f.Finishing(); len(old) > 0 {

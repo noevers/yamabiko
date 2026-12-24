@@ -483,7 +483,11 @@ func Main() {
 	// One reader of the device for every client this run will have: a move
 	// to another exit or node leaves the connections under way on the client
 	// they began on (tunMux, liveClient).
-	mux := newTunMux(relay.TunPacketIO(dev, cfg))
+	desktopIO := relay.TunPacketIO(dev, cfg)
+	if runtime.GOOS == "windows" && tp == yamabikoTransportUDP {
+		desktopIO = desktopInbound(ctx, desktopIO)
+	}
+	mux := newTunMux(desktopIO)
 	port := mux.Port()
 	mux.Activate(port)
 	go func() {
@@ -625,7 +629,7 @@ func Main() {
 		log.Printf("yamabiko: metrics at http://%s/ (Prometheus at /metrics)", addr)
 	}
 	if addr := doc.Str("control", ""); addr != "" {
-		stopControl, where, err := runControl(addr, live, live.names, path, engine, nsEngine, desk, stop)
+		stopControl, where, err := runControl(addr, live, live.names, path, engine, nsEngine, desk, stop, mux)
 		if err != nil {
 			log.Fatalf("yamabiko: control: %v", err)
 		}

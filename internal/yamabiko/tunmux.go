@@ -38,8 +38,9 @@ type tunMux struct {
 	flows     map[muxFlow]*muxEntry
 	lastSweep time.Time
 
-	wmu  sync.Mutex // the routers' inbound side, and the device, one writer at a time
-	pool sync.Pool
+	wmu        sync.Mutex // the routers' inbound side, and the device, one writer at a time
+	pool       sync.Pool
+	queueDrops atomic.Uint64 // packets dropped because a port queue was full
 }
 
 // tunPort is one client's side of a tunMux.
@@ -146,6 +147,7 @@ func (m *tunMux) Run(ctx context.Context) error {
 		select {
 		case p.in <- bp:
 		default: // the client is not keeping up: dropped, as a full queue would
+			m.queueDrops.Add(1)
 			m.put(bp)
 		}
 	}
@@ -267,6 +269,19 @@ func (m *tunMux) inbound(p *tunPort, pkt []byte, now time.Time) {
 	p.lastUse.Store(now.UnixNano())
 }
 
+// DiagnosticStats reports packet drops in the multiplexer and its adapter.
+func (m *tunMux) DiagnosticStats() map[string]uint64 {
+	out := map[string]uint64{"mux_queue_drops": m.queueDrops.Load()}
+	if d, ok := m.app.(*desktopDelivery); ok {
+		out["downstream_queue_drops"] = d.drops.Load()
+		out["adapter_write_errors"] = d.writeErrors.Load()
+	}
+	if w, ok := m.app.(interface{ RingFullDrops() uint64 }); ok {
+		out["wintun_ring_full_drops"] = w.RingFullDrops()
+	}
+	return out
+}
+
 // Flows counts the connections p carries.
 func (m *tunMux) Flows(p *tunPort) int {
 	m.mu.Lock()
@@ -330,6 +345,13 @@ func (p *tunPort) WritePacket(pkt []byte) error {
 }
 
 // Close does not close the device, which the other ports share.
+func (p *tunPort) RingFullDrops() uint64 {
+	if w, ok := p.m.app.(interface{ RingFullDrops() uint64 }); ok {
+		return w.RingFullDrops()
+	}
+	return 0
+}
+
 func (p *tunPort) Close() error { return nil }
 
 // Quiet says whether nothing of p's connections has gone either way for d.
